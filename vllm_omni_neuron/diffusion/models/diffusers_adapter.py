@@ -5,11 +5,75 @@ The initial target pipeline is FLUX.2 Klein. Request conversion and output
 packing remain owned by vLLM-Omni's Diffusers adapter.
 """
 
+import logging
+import time
+
 import torch
-from diffusers import Flux2KleinPipeline
+from diffusers import FlowMatchEulerDiscreteScheduler, Flux2KleinPipeline
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteSchedulerOutput,
+)
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter import (
     DiffusersAdapterPipeline,
 )
+from vllm_omni.errors import OmniClientError
+
+from vllm_omni_neuron import envs
+
+logger = logging.getLogger(__name__)
+
+
+def _euler_update(sample, model_output, dt):
+    # Same arithmetic and dtype promotion as FlowMatchEulerDiscreteScheduler.step.
+    prev_sample = sample.to(torch.float32) + dt * model_output
+    return prev_sample.to(model_output.dtype)
+
+
+class _CompiledEulerStep:
+    """Drop-in for ``FlowMatchEulerDiscreteScheduler.step`` with one graph per latent shape.
+
+    Compiling ``scheduler.step`` itself with ``dynamic=False`` specializes on the Python int
+    ``step_index``, so every denoising step becomes a separate graph (and NEFF). Here the index
+    bookkeeping stays in Python and only the update is compiled, with ``dt`` passed as a tensor.
+    """
+
+    def __init__(self, scheduler, compile_kwargs):
+        if not isinstance(scheduler, FlowMatchEulerDiscreteScheduler):
+            raise ValueError(
+                "The Neuron Diffusers PoC requires FlowMatchEulerDiscreteScheduler, got "
+                f"{type(scheduler).__name__}."
+            )
+        if scheduler.config.stochastic_sampling:
+            raise ValueError("Stochastic sampling is not supported by the Neuron Diffusers PoC.")
+        self._scheduler = scheduler
+        self._update = torch.compile(_euler_update, **compile_kwargs)
+        self._sigmas = None
+        self._dts = None
+
+    def _dts_for(self, sigmas, device):
+        # set_timesteps creates a new sigmas tensor per request: one device-to-host copy per request.
+        if self._sigmas is not sigmas:
+            cpu_sigmas = sigmas.detach().to("cpu", torch.float32)
+            diffs = cpu_sigmas[1:] - cpu_sigmas[:-1]
+            self._dts = [diffs[i].clone().to(device) for i in range(diffs.shape[0])]
+            self._sigmas = sigmas
+        return self._dts
+
+    def __call__(self, model_output, timestep, sample, *args, return_dict=True, **kwargs):
+        if args or kwargs:
+            raise TypeError(
+                "The Neuron Diffusers PoC scheduler step accepts only "
+                "(model_output, timestep, sample, return_dict)."
+            )
+        scheduler = self._scheduler
+        if scheduler.step_index is None:
+            scheduler._init_step_index(timestep)
+        dt = self._dts_for(scheduler.sigmas, sample.device)[scheduler.step_index]
+        prev_sample = self._update(sample, model_output, dt)
+        scheduler._step_index += 1
+        if not return_dict:
+            return (prev_sample,)
+        return FlowMatchEulerDiscreteSchedulerOutput(prev_sample=prev_sample)
 
 
 class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
@@ -70,19 +134,60 @@ class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
 
     def _build_call_kwargs(self, req):
         kwargs = super()._build_call_kwargs(req)
+        height, width = envs.VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS[0]
         if req.is_dummy_run():
-            # Omni probes every advertised modality at 512px. This PoC covers
-            # text-to-image at 256px, not Klein's image-editing path.
+            # Omni probes every advertised modality at 512px. Neuron compiles one graph set per
+            # resolution, so warm up the first declared resolution instead (text-to-image only).
             kwargs.pop("image", None)
-            kwargs.update(height=256, width=256, guidance_scale=1.0)
-        elif kwargs.get("image") is not None:
-            raise ValueError("The Neuron Diffusers PoC supports text-to-image only.")
+            kwargs.update(height=height, width=width, guidance_scale=1.0)
+            return kwargs
+        if kwargs.get("image") is not None:
+            raise OmniClientError("The Neuron Diffusers PoC supports text-to-image only.")
+        # Unset height/width default to the first declared resolution rather than the pipeline's 1024px.
+        if kwargs.get("height") is None:
+            kwargs["height"] = height
+        if kwargs.get("width") is None:
+            kwargs["width"] = width
+        # The step count needs no check: no compiled graph depends on it.
+        requested = (kwargs["height"], kwargs["width"])
+        if requested not in envs.VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS:
+            supported = ", ".join(
+                f"{h}x{w}" for h, w in envs.VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS
+            )
+            raise OmniClientError(
+                f"Unsupported resolution {requested[0]}x{requested[1]}: Neuron compiles each resolution "
+                f"ahead of serving. Supported HxW: {supported} "
+                "(configure with VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS)."
+            )
         return kwargs
+
+    def warmup(self):
+        """Compile every declared resolution before serving, so no request triggers compilation."""
+        for height, width in envs.VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS:
+            start = time.perf_counter()
+            with torch.inference_mode():
+                # Two steps run every compiled region; other step counts reuse the same graphs.
+                self._pipeline(
+                    prompt="warmup",
+                    height=height,
+                    width=width,
+                    num_inference_steps=2,
+                    guidance_scale=1.0,
+                    generator=torch.Generator("cpu").manual_seed(0),
+                )
+            logger.info(
+                "Neuron Diffusers warmup %dx%d: %.1fs", height, width, time.perf_counter() - start
+            )
 
     def compile(self, *, backend, options=None, fullgraph=True):
         # The serving runtime requires dtype-changing operations in compiled
         # graphs (e.g. Qwen's attention mask conversion and VAE normalization).
         compile_kwargs = dict(backend=backend, options=options, fullgraph=fullgraph, dynamic=False)
+        # Each compiled region holds one graph per declared resolution. Other resolutions are
+        # rejected before reaching the pipeline, so this limit is never exceeded.
+        torch._dynamo.config.recompile_limit = max(
+            torch._dynamo.config.recompile_limit, len(envs.VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS)
+        )
         if self._pipeline.text_encoder is not None:
             from transformers.utils.output_capturing import install_all_output_capturing_hooks
 
@@ -104,7 +209,5 @@ class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
             setattr(
                 self._pipeline, name, torch.compile(getattr(self._pipeline, name), **compile_kwargs)
             )
-        self._pipeline.scheduler.step = torch.compile(
-            self._pipeline.scheduler.step, **compile_kwargs
-        )
+        self._pipeline.scheduler.step = _CompiledEulerStep(self._pipeline.scheduler, compile_kwargs)
         return self

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from diffusers import Flux2KleinPipeline
+from diffusers import FlowMatchEulerDiscreteScheduler, Flux2KleinPipeline
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter import (
     DiffusersAdapterPipeline,
 )
@@ -48,7 +48,7 @@ def adapter(config):
     result._pipeline.transformer = MagicMock()
     result._pipeline.text_encoder = None
     result._pipeline.vae = SimpleNamespace(decode=MagicMock())
-    result._pipeline.scheduler = SimpleNamespace(step=MagicMock())
+    result._pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
     result._pipeline._execution_device = torch.device("cpu")
     return result
 
@@ -184,15 +184,8 @@ def test_runner_selects_adapter_without_native_loader(config, monkeypatch):
     assert runner.cache_backend is None
 
 
-@pytest.mark.parametrize("compile_transformer", [False, True])
-def test_tiny_klein_cpu_matches_direct_diffusers(config, monkeypatch, compile_transformer):
-    import inspect
-
-    from diffusers import (
-        AutoencoderKLFlux2,
-        FlowMatchEulerDiscreteScheduler,
-        Flux2Transformer2DModel,
-    )
+def _tiny_klein_pipeline():
+    from diffusers import AutoencoderKLFlux2, Flux2Transformer2DModel
 
     torch.manual_seed(0)
     pipe = Flux2KleinPipeline(
@@ -227,6 +220,58 @@ def test_tiny_klein_cpu_matches_direct_diffusers(config, monkeypatch, compile_tr
         is_distilled=True,
     ).to(dtype=torch.bfloat16)
     pipe.set_progress_bar_config(disable=True)
+    return pipe
+
+
+def _tiny_klein_adapter(config, monkeypatch):
+    pipe = _tiny_klein_pipeline()
+    adapter = NeuronDiffusersAdapterPipeline(od_config=config, device=torch.device("cpu"))
+    monkeypatch.setattr(adapter, "_load_pipeline_from_pretrained", lambda *args: pipe)
+    adapter.load_weights()
+    adapter.to("cpu")
+    return adapter, pipe
+
+
+def test_step_count_does_not_recompile(config, monkeypatch):
+    adapter, pipe = _tiny_klein_adapter(config, monkeypatch)
+    graphs = []
+
+    def counting_backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    embeddings = torch.randn(1, 4, 16, dtype=torch.bfloat16)
+
+    def generate(size, steps):
+        with torch.inference_mode():
+            pipe(
+                prompt_embeds=embeddings,
+                height=size,
+                width=size,
+                num_inference_steps=steps,
+                guidance_scale=1.0,
+                generator=torch.Generator("cpu").manual_seed(42),
+                output_type="pt",
+            )
+
+    torch._dynamo.reset()
+    with torch._dynamo.config.patch(recompile_limit=64):
+        adapter.compile(backend=counting_backend)
+        generate(8, 2)
+        graphs_per_shape = len(graphs)
+        generate(8, 4)
+        generate(8, 8)
+        assert len(graphs) == graphs_per_shape
+        generate(16, 4)
+        assert len(graphs) == 2 * graphs_per_shape
+
+
+@pytest.mark.parametrize("compile_transformer", [False, True])
+def test_tiny_klein_cpu_matches_direct_diffusers(config, monkeypatch, compile_transformer):
+    import inspect
+
+    monkeypatch.setenv("VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", "8x8")
+    pipe = _tiny_klein_pipeline()
     adapter = NeuronDiffusersAdapterPipeline(od_config=config, device=torch.device("cpu"))
     monkeypatch.setattr(adapter, "_load_pipeline_from_pretrained", lambda *args: pipe)
     adapter.load_weights()
@@ -279,6 +324,135 @@ def test_startup_warmup_is_text_to_image(adapter, monkeypatch):
     assert "image" not in kwargs
     assert kwargs["height"] == kwargs["width"] == 256
     assert kwargs["guidance_scale"] == 1.0
+
+
+def test_startup_warmup_uses_first_declared_resolution(adapter, monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", "512x768,256x256")
+    monkeypatch.setattr(DiffusersAdapterPipeline, "_build_call_kwargs", lambda *args: {})
+    kwargs = adapter._build_call_kwargs(SimpleNamespace(is_dummy_run=lambda: True))
+    assert (kwargs["height"], kwargs["width"]) == (512, 768)
+
+
+def _request_kwargs(adapter, monkeypatch, **kwargs):
+    monkeypatch.setattr(DiffusersAdapterPipeline, "_build_call_kwargs", lambda *args: dict(kwargs))
+    return adapter._build_call_kwargs(SimpleNamespace(is_dummy_run=lambda: False))
+
+
+@pytest.mark.parametrize("steps", [None, 2, 4, 50])
+def test_declared_resolutions_accept_any_step_count(adapter, monkeypatch, steps):
+    monkeypatch.setenv("VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", "256x256,512x512")
+    kwargs = _request_kwargs(adapter, monkeypatch, height=512, width=512, num_inference_steps=steps)
+    assert (kwargs["height"], kwargs["width"], kwargs["num_inference_steps"]) == (512, 512, steps)
+
+
+@pytest.mark.parametrize("height,width", [(1024, 1024), (256, 512)])
+def test_undeclared_resolutions_are_rejected_before_compiling(adapter, monkeypatch, height, width):
+    from vllm_omni.errors import OmniClientError
+
+    with pytest.raises(OmniClientError, match="Supported HxW: 256x256") as error:
+        _request_kwargs(adapter, monkeypatch, height=height, width=width)
+    assert error.value.status_code == 400
+
+
+def test_unset_resolution_defaults_to_first_declared_resolution(adapter, monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", "512x512,256x256")
+    kwargs = _request_kwargs(adapter, monkeypatch, height=None)
+    assert (kwargs["height"], kwargs["width"]) == (512, 512)
+
+
+def test_resolution_parsing():
+    from vllm_omni_neuron.envs import parse_resolutions
+
+    assert parse_resolutions("256x256, 512X768,256x256") == [(256, 256), (512, 768)]
+    with pytest.raises(ValueError, match="HxW"):
+        parse_resolutions("256x256x4")
+
+
+def test_warmup_runs_every_declared_resolution(adapter, monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", "256x256,512x512")
+    adapter.warmup()
+    resolutions = [
+        (call.kwargs["height"], call.kwargs["width"]) for call in adapter._pipeline.call_args_list
+    ]
+    assert resolutions == [(256, 256), (512, 512)]
+
+
+def test_compile_raises_recompile_limit_to_cover_declared_resolutions(adapter, monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", ",".join(f"{64 * i}x64" for i in range(1, 13))
+    )
+    with torch._dynamo.config.patch(recompile_limit=8):
+        adapter.compile(backend="eager")
+        assert torch._dynamo.config.recompile_limit == 12
+
+
+def _set_schedule(scheduler, steps, seq_len):
+    from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
+
+    sigmas = torch.linspace(1.0, 1 / steps, steps).numpy()
+    scheduler.set_timesteps(sigmas=sigmas, mu=compute_empirical_mu(seq_len, steps))
+    scheduler.set_begin_index(0)
+
+
+def test_scheduler_step_compiles_once_per_shape_not_per_step(adapter):
+    graphs = []
+
+    def counting_backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    scheduler = adapter._pipeline.scheduler
+    adapter.compile(backend=counting_backend)
+    for seq_len, steps in [(16, 2), (16, 4), (16, 4), (64, 4), (16, 8)]:
+        _set_schedule(scheduler, steps, seq_len)
+        latents = torch.randn(1, seq_len, 8, dtype=torch.bfloat16)
+        for t in scheduler.timesteps:
+            latents = scheduler.step(torch.randn_like(latents), t, latents, return_dict=False)[0]
+    # 2 latent shapes. Per-step specialization would give 2 + 4 + 4 + 8 = 18 graphs.
+    assert len(graphs) == 2
+
+
+def test_compiled_scheduler_step_matches_diffusers_bitwise(adapter):
+    reference = FlowMatchEulerDiscreteScheduler()
+    compiled = adapter._pipeline.scheduler
+    adapter.compile(backend="eager")
+    torch.manual_seed(0)
+    expected = actual = torch.randn(1, 16, 8, dtype=torch.bfloat16)
+    for scheduler in (reference, compiled):
+        _set_schedule(scheduler, 4, 16)
+    for t in reference.timesteps:
+        noise = torch.randn_like(expected)
+        expected = reference.step(noise, t, expected, return_dict=False)[0]
+        actual = compiled.step(noise, t, actual).prev_sample
+    assert compiled.step_index == reference.step_index == 4
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_compile_rejects_unsupported_scheduler(adapter):
+    adapter._pipeline.scheduler = FlowMatchEulerDiscreteScheduler(stochastic_sampling=True)
+    with pytest.raises(ValueError, match="Stochastic"):
+        adapter.compile(backend="eager")
+
+
+def test_lite_accelerator_synchronize_uses_neuron_synchronize(monkeypatch):
+    from vllm_omni_neuron.lite_compat import ensure_accelerator_synchronize
+
+    original = MagicMock()
+    neuron_synchronize = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "synchronize", original)
+    monkeypatch.setattr(
+        torch, "neuron", SimpleNamespace(synchronize=neuron_synchronize), raising=False
+    )
+    accelerator = SimpleNamespace(type="neuron")
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: accelerator)
+    ensure_accelerator_synchronize()
+    ensure_accelerator_synchronize()  # idempotent
+    torch.accelerator.synchronize()
+    neuron_synchronize.assert_called_once_with(None)
+    original.assert_not_called()
+    accelerator.type = "cuda"
+    torch.accelerator.synchronize()
+    original.assert_called_once_with(None)
 
 
 def test_user_image_editing_is_rejected(adapter, monkeypatch):

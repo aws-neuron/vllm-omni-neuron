@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     NEURON_LOGICAL_NC_CONFIG: int | None = None
     # Keep VLLM_NEURON_LIBTORCH_NEURONX_LITE for now, for new added env var, better use VLLM_OMNI_NEURON_
     VLLM_NEURON_LIBTORCH_NEURONX_LITE: bool = False
+    # Resolutions the Diffusers adapter compiles at startup and accepts, as "HxW[,HxW...]".
+    # The first entry is the default for requests that omit height or width.
+    VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS: list[tuple[int, int]] = [(256, 256)]
 
 
 def maybe_convert_bool(value: str | None) -> bool | None:
@@ -39,10 +42,28 @@ def _get_bool(name: str, default: bool) -> bool:
     return default if value is None else value
 
 
+def parse_resolutions(value: str) -> list[tuple[int, int]]:
+    resolutions = []
+    for item in value.split(","):
+        try:
+            height, width = (int(part) for part in item.strip().lower().split("x"))
+        except ValueError:
+            raise ValueError(
+                f"Invalid VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS entry {item!r}; expected HxW, "
+                "for example 256x256,512x512."
+            ) from None
+        if (height, width) not in resolutions:
+            resolutions.append((height, width))
+    return resolutions
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     "NEURON_LOGICAL_NC_CONFIG": lambda: maybe_convert_int(os.getenv("NEURON_LOGICAL_NC_CONFIG")),
     "VLLM_NEURON_LIBTORCH_NEURONX_LITE": lambda: _get_bool(
         "VLLM_NEURON_LIBTORCH_NEURONX_LITE", False
+    ),
+    "VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS": lambda: parse_resolutions(
+        os.getenv("VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS", "256x256")
     ),
 }
 

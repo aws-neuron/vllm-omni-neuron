@@ -189,6 +189,7 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
             if vllm_envs.VLLM_CACHE_ROOT:
                 options["compiler_workdir"] = vllm_envs.VLLM_CACHE_ROOT
             self.pipeline.compile(backend=get_compile_backend_name(), options=options)
+            self.pipeline.warmup()
         logger.info("Neuron Diffusers adapter loaded on %s (single device).", self.device)
 
     def _alias_cache_dit_enabler(self) -> None:

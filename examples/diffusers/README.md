@@ -5,8 +5,28 @@ This is an experimental **single-device, BF16, text-to-image** path for
 Diffusers, reuses vLLM-Omni request/output conversion, and compiles the Diffusers
 text encoder, transformer, VAE decoder, scheduler step, and tensor preparation
 regions through the native Neuron compiler. Tokenization and loop orchestration
-remain in Python. Compilation uses static shapes (`dynamic=False`); a new
-shape or scheduler step count can trigger additional compilation. It does not introduce a second Klein implementation.
+remain in Python. Compilation uses static shapes (`dynamic=False`), so the
+served resolutions are declared up front (see below). It does not introduce a second Klein implementation.
+
+## Declared resolutions
+
+Neuron has no dynamic shapes, so every resolution is a separate compilation. The
+adapter compiles a declared list of `HxW` resolutions at startup and serves only those:
+
+```bash
+export VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS=256x256,512x512  # default: 256x256
+```
+
+- Startup compiles every declared resolution, so no request waits on compilation.
+- Any step count works at a declared resolution without recompiling: the scheduler
+  step takes its step size as a tensor input, so no compiled graph depends on the step count.
+- A request for any other resolution is rejected with a client error and the server keeps
+  serving. vLLM-Omni 0.29.0rc1's inline executor drops the error's status code, so it
+  currently arrives as HTTP 500 instead of 400.
+- A request that omits height or width uses the first declared resolution.
+
+Each declared resolution adds startup compile time on a cold NEFF cache; keep
+`TORCH_NEURONX_NEFF_CACHE_DIR` on persistent storage so restarts reuse it.
 
 ## Environment
 
@@ -37,31 +57,35 @@ The native route in the pinned vLLM-Neuron release uses libtorch-neuronx-lite.
 Do not export NEURON_RT_VISIBLE_CORES in the Omni parent process; use
 NEURON_VISIBLE_DEVICES and let the plugin assign cores to workers.
 
-## Standalone baseline
-
-```bash
-NEURON_RT_VISIBLE_CORES=0 python ~/diffusers/examples/inference/flux2_klein_neuron.py \
-    --compile-transformer --height 256 --width 256 --runs 2
-```
-
 ## Offline serving through Omni
 
 ```bash
 python examples/diffusers/run.py --height 256 --width 256 --runs 2
 ```
 
-Startup warmup and the first request trigger compilation. The second uses the same seed and shape
-with a fresh CPU generator. Compare both outputs with the standalone baseline;
+256x256 is the default declared resolution. To run another resolution, declare it first,
+for example:
+
+```bash
+VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS=512x512 python examples/diffusers/run.py --height 512 --width 512
+```
+
+The second request uses the same seed and shape
+with a fresh CPU generator. Compare both outputs for reproducibility and
 record cold and warm timings separately. Larger shapes may require additional
 memory or different attention kernels and are not validated by this PoC.
 
 ## Online serving (not yet validated)
 
 ```bash
+export VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS=256x256,512x512  # every resolution clients may request
 vllm serve black-forest-labs/FLUX.2-klein-4B --omni \
     --diffusion-load-format diffusers --dtype bfloat16 \
     --tensor-parallel-size 1
 ```
+
+The server is ready once all declared resolutions have compiled. A request's `size` must
+match one of them; see [Declared resolutions](#declared-resolutions).
 
 ```bash
 curl http://localhost:8000/v1/images/generations \
