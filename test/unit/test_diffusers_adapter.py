@@ -45,7 +45,7 @@ def config():
 def adapter(config):
     result = NeuronDiffusersAdapterPipeline(od_config=config, device=torch.device("cpu"))
     result._pipeline = MagicMock(spec=Flux2KleinPipeline)
-    result._pipeline.transformer = MagicMock()
+    result._pipeline.transformer = MagicMock(dtype=torch.float32)
     result._pipeline.text_encoder = None
     result._pipeline.vae = SimpleNamespace(decode=MagicMock())
     result._pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
@@ -73,7 +73,7 @@ def test_compile_wraps_transformer_and_decoder_and_returns_adapter(adapter, monk
     compile_model = MagicMock(return_value=compiled)
     monkeypatch.setattr(torch, "compile", compile_model)
     assert adapter.compile(backend="neuron", options={"compiler_workdir": "/tmp/test"}) is adapter
-    assert compile_model.call_count == 6
+    assert compile_model.call_count == 7
     compile_model.assert_any_call(
         original,
         backend="neuron",
@@ -471,3 +471,66 @@ def test_compiled_latent_packing_materializes_contiguous_output(adapter):
     actual = adapter._pipeline._pack_latents(latents)
     assert actual.is_contiguous()
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_prompt_embeds_from_concatenated_layers_match_diffusers(batch_size):
+    from vllm_omni_neuron.diffusion.models.diffusers_adapter import (
+        _prompt_embeds_from_concatenated_layers,
+    )
+
+    class Encoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+            self.hidden_states = tuple(
+                torch.randn(batch_size, 4, 8, dtype=torch.bfloat16) for _ in range(4)
+            )
+
+        @property
+        def dtype(self):
+            return self.weight.dtype
+
+        @property
+        def device(self):
+            return self.weight.device
+
+        def forward(self, **kwargs):
+            return SimpleNamespace(hidden_states=self.hidden_states)
+
+    tokenizer = MagicMock(
+        return_value={
+            "input_ids": torch.ones(1, 4, dtype=torch.long),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        }
+    )
+    kwargs = dict(
+        text_encoder=Encoder(),
+        tokenizer=tokenizer,
+        prompt=["prompt"] * batch_size,
+        max_sequence_length=4,
+        hidden_states_layers=(3, 1, 2),
+    )
+    expected = Flux2KleinPipeline._get_qwen3_prompt_embeds(**kwargs)
+    wrapped = _prompt_embeds_from_concatenated_layers(Flux2KleinPipeline._get_qwen3_prompt_embeds)
+    actual = wrapped(**kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.is_contiguous()
+
+
+def test_compiled_latent_unpacking_materializes_contiguous_output(adapter):
+    adapter._pipeline._unpack_latents_with_ids = Flux2KleinPipeline._unpack_latents_with_ids
+    adapter._pipeline._unpatchify_latents = Flux2KleinPipeline._unpatchify_latents
+    adapter.compile(backend="eager")
+    latents = torch.randn(1, 4 * 4, 8)
+    ids = Flux2KleinPipeline._prepare_latent_ids(torch.zeros(1, 8, 4, 4))
+    expected = Flux2KleinPipeline._unpack_latents_with_ids(latents, ids, 4, 4)
+    actual = adapter._pipeline._unpack_latents_with_ids(latents, ids, 4, 4)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        adapter._pipeline._unpatchify_latents(actual),
+        Flux2KleinPipeline._unpatchify_latents(expected),
+        rtol=0,
+        atol=0,
+    )

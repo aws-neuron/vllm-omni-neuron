@@ -5,8 +5,11 @@ The initial target pipeline is FLUX.2 Klein. Request conversion and output
 packing remain owned by vLLM-Omni's Diffusers adapter.
 """
 
+import functools
+import inspect
 import logging
 import time
+from types import SimpleNamespace
 
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler, Flux2KleinPipeline
@@ -74,6 +77,54 @@ class _CompiledEulerStep:
         if not return_dict:
             return (prev_sample,)
         return FlowMatchEulerDiscreteSchedulerOutput(prev_sample=prev_sample)
+
+
+# libtorch-neuronx-lite's eager kernels reject a copy from a non-contiguous view
+# ("Expected self.is_contiguous()") and a copy that changes dtype ("Expected self.dtype() ==
+# dst.dtype()"). The regions below that need either run compiled, or are rewritten here.
+
+
+class _ConcatenatedHiddenStates(torch.nn.Module):
+    """Text encoder whose output holds the selected hidden layers as one concatenated layer.
+
+    Klein builds prompt embeddings with stack -> permute -> reshape, and the reshape copies a
+    non-contiguous view. Concatenating along the feature dim gives the same values; with a
+    single layer, Klein's reshape is a view and nothing is copied.
+    """
+
+    def __init__(self, text_encoder, layers):
+        super().__init__()
+        self.text_encoder = text_encoder
+        self.layers = tuple(layers)
+
+    @property
+    def dtype(self):
+        return self.text_encoder.dtype
+
+    @property
+    def device(self):
+        return self.text_encoder.device
+
+    def forward(self, **kwargs):
+        output = self.text_encoder(**kwargs)
+        hidden_states = torch.cat([output.hidden_states[k] for k in self.layers], dim=-1)
+        return SimpleNamespace(hidden_states=(hidden_states,))
+
+
+def _prompt_embeds_from_concatenated_layers(get_prompt_embeds):
+    signature = inspect.signature(get_prompt_embeds)
+
+    @functools.wraps(get_prompt_embeds)
+    def wrapper(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        bound.arguments["text_encoder"] = _ConcatenatedHiddenStates(
+            bound.arguments["text_encoder"], bound.arguments["hidden_states_layers"]
+        )
+        bound.arguments["hidden_states_layers"] = (0,)
+        return get_prompt_embeds(*bound.args, **bound.kwargs)
+
+    return wrapper
 
 
 class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
@@ -188,6 +239,10 @@ class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
         torch._dynamo.config.recompile_limit = max(
             torch._dynamo.config.recompile_limit, len(envs.VLLM_OMNI_NEURON_DIFFUSERS_RESOLUTIONS)
         )
+        pipeline = self._pipeline
+        pipeline._get_qwen3_prompt_embeds = _prompt_embeds_from_concatenated_layers(
+            pipeline._get_qwen3_prompt_embeds
+        )
         if self._pipeline.text_encoder is not None:
             from transformers.utils.output_capturing import install_all_output_capturing_hooks
 
@@ -205,9 +260,13 @@ class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
             return pack_latents(latents).contiguous()
 
         self._pipeline._pack_latents = torch.compile(pack_contiguous, **compile_kwargs)
-        for name in ("_prepare_timestep", "_prepare_vae_latents"):
-            setattr(
-                self._pipeline, name, torch.compile(getattr(self._pipeline, name), **compile_kwargs)
-            )
+        unpack_latents = pipeline._unpack_latents_with_ids
+
+        def unpack_contiguous(*args, **kwargs):
+            return unpack_latents(*args, **kwargs).contiguous()
+
+        pipeline._unpack_latents_with_ids = torch.compile(unpack_contiguous, **compile_kwargs)
+        pipeline._unpatchify_latents = torch.compile(pipeline._unpatchify_latents, **compile_kwargs)
+        pipeline._prepare_timestep = torch.compile(pipeline._prepare_timestep, **compile_kwargs)
         self._pipeline.scheduler.step = _CompiledEulerStep(self._pipeline.scheduler, compile_kwargs)
         return self
