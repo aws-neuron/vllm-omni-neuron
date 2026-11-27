@@ -116,6 +116,7 @@ def _repair_neuron_device_module() -> None:
     covered too.
     """
     from vllm_omni_neuron.lite_compat import (
+        ensure_accelerator_synchronize,
         ensure_current_device_index,
         ensure_neuron_amp_device_module,
         is_lite_runtime,
@@ -124,6 +125,7 @@ def _repair_neuron_device_module() -> None:
     ensure_neuron_amp_device_module()
     if is_lite_runtime():
         ensure_current_device_index()
+        ensure_accelerator_synchronize()
 
 
 _repair_neuron_device_module()

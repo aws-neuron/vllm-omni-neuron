@@ -57,6 +57,31 @@ def ensure_current_device_index() -> None:
     torch.accelerator.current_device_index = lambda: 0
 
 
+def ensure_accelerator_synchronize() -> None:
+    """Route ``torch.accelerator.synchronize()`` to ``torch.neuron.synchronize()`` under Lite.
+
+    Lite raises "Backend doesn't support synchronizing all streams on device" from the
+    generic call. vLLM-Omni's inline executor calls it after any worker exception to check
+    whether the device survived, so without this every failed request (an invalid shape, a
+    compile error) marks the executor dead and the server stays unhealthy until restarted.
+    """
+    import torch
+
+    original = torch.accelerator.synchronize
+    if getattr(original, "_neuron_lite_synchronize", False) is True:
+        return
+
+    def synchronize(device=None):
+        accelerator = torch.accelerator.current_accelerator()
+        if accelerator is not None and accelerator.type == "neuron":
+            torch.neuron.synchronize(device)
+        else:
+            original(device)
+
+    synchronize._neuron_lite_synchronize = True
+    torch.accelerator.synchronize = synchronize
+
+
 def is_lite_runtime() -> bool:
     """Return whether the Lite runtime is explicitly enabled."""
 
