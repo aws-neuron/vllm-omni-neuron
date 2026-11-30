@@ -47,3 +47,59 @@ WAN2_2_I2V_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
+# Topology for FLUX.1-dev. vllm-omni ships no topology whose ``diffusers_class_name`` is
+# ``FluxPipeline``, so without it the deploy YAML is ignored.
+FLUX1_PIPELINE = PipelineConfig(
+    model_type="flux1",
+    model_arch="Flux1Pipeline",
+    diffusers_class_name="FluxPipeline",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="dit",
+            execution_type=StageExecutionType.DIFFUSION,
+            input_sources=(),
+            final_output=True,
+            final_output_type="image",
+            model_arch="Flux1Pipeline",
+        ),
+    ),
+)
+
+# Topology for MiniMax-H3. vllm-omni ships only ``minimax_h3_disaggregated``, which runs the
+# Qwen3-VL conditioner as its own ``llm_ar`` stage and declares no ``diffusers_class_name``.
+# The Neuron pipeline runs the conditioner itself, so its topology is one diffusion stage.
+MINIMAX_H3_PIPELINE = PipelineConfig(
+    model_type="minimax_h3",
+    model_arch="MiniMaxH3ModularPipeline",
+    diffusers_class_name="MiniMaxH3ModularPipeline",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="dit",
+            execution_type=StageExecutionType.DIFFUSION,
+            input_sources=(),
+            final_output=True,
+            final_output_type="video",
+            model_arch="MiniMaxH3ModularPipeline",
+        ),
+    ),
+)
+
+# Topology for the FLUX.3 Action robot policy: no ``diffusers_class_name``, selected by ``pipeline: flux3_action``.
+FLUX3_ACTION_PIPELINE = PipelineConfig(
+    model_type="flux3_action",
+    model_arch="Flux3ActionPipeline",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="dit",
+            execution_type=StageExecutionType.DIFFUSION,
+            input_sources=(),
+            final_output=True,
+            final_output_type="action",
+            model_arch="Flux3ActionPipeline",
+        ),
+    ),
+)

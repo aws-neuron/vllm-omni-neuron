@@ -68,8 +68,9 @@ def adaln_quant_torch_ref(
         ocp (bool): FP8 range: True -> 448 (e4m3fn), False -> 240 (e4m3).
         residual (torch.Tensor): ``[..., H]`` residual added to ``gate * hidden`` before the norm.
             ``None`` disables the fused add (plain ``Norm(hidden)`` semantics).
-        gate (torch.Tensor): ``[H]`` / ``[1, H]`` / ``[B, 1, H]`` multiplier applied to ``hidden``
-            before the residual add, or ``None`` (plain add). Ignored when ``residual`` is ``None``.
+        gate (torch.Tensor): ``[H]`` / ``[1, H]`` / ``[B, 1, H]`` / per-row ``[..., H]`` multiplier
+            applied to ``hidden`` before the residual add, or ``None`` (plain add). Ignored when
+            ``residual`` is ``None``.
 
     Returns:
         dict with:

@@ -1,0 +1,71 @@
+# LingBot-World-V2 14B causal-fast on one trn2.48xlarge at LNC 1 (NEURON_LOGICAL_NC_CONFIG=1).
+#
+# Real-time stepwise serving (WS /v1/realtime/video) on the AR-Diffusion engine. The platform
+# replaces upstream's ARDiffusionModelRunner with NeuronARDiffusionModelRunner (upstream's paged KV
+# manager over the Neuron paged pool, one 1,560-token block per latent frame), and the Neuron
+# plugin registers NeuronLingBotWorldPipeline under upstream's LingBotWorldCausalDMDPipeline
+# architecture.
+#
+# vLLM-Omni 0.32's diffusion stages hand off once per request (no per-chunk hand-off between
+# stages), and multi-stage pipelines reject `session.interaction` / `session.playback`; so LingBot
+# runs as one engine stage and overlaps ENCODE / DECODE on its role workers inside it.
+# TODO: move ENCODE / DECODE to separate engine stages once vLLM-Omni streams diffusion stages
+# (per-chunk hand-off and session.interaction across stages); the role entries map onto them.
+#
+# Placement (128 physical cores):
+#   DENOISE  the DiT, TP8 x CP8 = this stage's 64 ranks (devices 0-63)
+#   ENCODE   text: UMT5 TP16 (once per prompt); condition: the 2 x 8 streaming condition encoder,
+#            the session's whole condition sequence from session open
+#   DECODE   decode: the exact 2 x 8 spatial-split streaming VAE decode, beside the next chunk's DiT
+# The role entries (model_config.lingbot_aux.roles) all list cores 64-79: one 16-rank world. The
+# placement needs LNC 1 (cores 64-79 exist only with one logical core per physical core): export
+# NEURON_LOGICAL_NC_CONFIG=1 where the environment sets another value (the executor's LNC 1 is a
+# default, which an inherited value overrides). The
+# condition encoder runs on the decoder's VAE, interleaved with the decodes. The stage executor
+# (distributed_executor_backend) starts the role workers beside the DiT workers.
+#
+# Every DiT graph is static and compiled at load by a 6-chunk warm-up rollout (into the steady
+# state): text K/V, chunk prep, the denoise step with the sampler update and the commit; warm-up
+# and steady state differ only in the block table and mask values. The role workers compile and
+# warm up their graphs when they start.
+
+pipeline: lingbot_world
+# Upstream's multiprocess executor that also starts the role workers beside the DiT workers.
+distributed_executor_backend: vllm_omni_neuron.diffusion.models.lingbot_world.executor.LingBotWorldExecutor
+# single-stage pipeline: no next-stage processor (the deploy validator rejects the default true)
+async_chunk: false
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    devices: "0-63"
+    max_num_seqs: 1
+    model_class_name: LingBotWorldCausalDMDPipeline
+    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    step_execution: true
+    streaming_output: true
+    parallel_config:
+      tensor_parallel_size: 8
+      ulysses_degree: 8
+    default_sampling_params:
+      num_inference_steps: 4
+      output_type: pil
+      extra_args:
+        flow_shift: 5.0
+    model_config:
+      ar_diffusion_height: 480
+      ar_diffusion_width: 832
+      lingbot_aux:
+        roles:
+          text:
+            devices: "64-79"
+            parallel_config:
+              tensor_parallel_size: 16
+          condition:
+            devices: "64-79"
+            model_config:
+              lingbot_vae_grid: [2, 8]
+          decode:
+            devices: "64-79"
+            model_config:
+              lingbot_vae_grid: [2, 8]

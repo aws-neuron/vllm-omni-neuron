@@ -70,6 +70,9 @@ from .mlp_cte_mx_tensor_io import (
 from .mlp_cte_mx_tile_info import (
     MLPCTEMXTileInfo,
     build_mlp_cte_mx_tile_info,
+    footprint_B,
+    get_intermediate_tile_tensor_info,
+    get_output_tile_tensor_info,
 )
 from .mlp_cte_mx_transpose import transpose_source_tensor_tile
 
@@ -166,6 +169,48 @@ def _execute_on_shard(
         sbm,
     )
     cleanup_mlp_cte_constants(shard_mlp_params, sbm)
+
+
+def _late_output_alloc(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEMXTileInfo,
+    constants: MLPCTEConstants,
+    sbm: SbufManager,
+) -> bool:
+    """True when the output tiles must be allocated after the bf16 intermediates are freed.
+
+    The default order allocates, one after the other on the heap, the output tiles, the dequant
+    scales (MX / ROW_MX) and the FP8 intermediate tiles of one BxS tile, while the bf16
+    intermediates are still on the stack. The tile size planner does not count that point
+    (Wan2.2 FFN at TP=1: I = 13824 at a 512-token BxS tile). This sums those allocations at
+    their unaligned size, which is not more than the size the allocator takes. So when the sum
+    is larger than the free space, the default order cannot fit, and a tile that fits keeps the
+    default order.
+    """
+    num_bxs_subtiles = tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count
+    output_shape, output_dtype = get_output_tile_tensor_info(mlp_params, constants, tile_info.down_proj_bxs_dim_tile)
+    intermediate_shape, _ = get_intermediate_tile_tensor_info(
+        mlp_params, constants, tile_info.down_proj_bxs_dim_tile, tile_info.intermediate_dim_tile
+    )
+    subtile_bytes = footprint_B(output_shape, output_dtype)
+    subtile_bytes += footprint_B(intermediate_shape, constants.down_proj_quant_data_type)
+    if mlp_params.quant_params.is_quant_mx() or mlp_params.quant_params.is_quant_row_mx():
+        dequant_scales_shape = (  # same shape as intermediate_dequant_scales_sbuf
+            tile_info.intermediate_dim_tile.subtile_dim_info.tile_count,
+            tile_info.intermediate_dim_tile.tile_count,
+            tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_size,
+        )
+        subtile_bytes += footprint_B(dequant_scales_shape, nl.uint8)
+    return num_bxs_subtiles * subtile_bytes > sbm.get_free_space()
+
+
+def _pop_intermediate_tiles(mlp_params: MLPParameters, tile_info: MLPCTEMXTileInfo, sbm: SbufManager):
+    """Free the FP8 intermediate tiles, then the dequant scales (MX / ROW_MX), of one BxS tile."""
+    for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
+        sbm.pop_heap()  # intermediate_tensor_sbuf
+    if mlp_params.quant_params.is_quant_mx() or mlp_params.quant_params.is_quant_row_mx():
+        for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
+            sbm.pop_heap()  # intermediate_dequant_scales_sbuf
 
 
 def _mlp_cte_single_shard(
@@ -411,15 +456,20 @@ def _mlp_cte_single_shard(
 
             sbm.close_scope()  # gate_up_projection (free hidden_tile_scales_sbuf)
 
+            # The output tiles are first written by the down projection. When they, the dequant
+            # scales and the FP8 intermediates cannot all fit next to the bf16 intermediates,
+            # allocate the output tiles after intermediate_alive closes (see _late_output_alloc).
+            late_output_alloc = _late_output_alloc(mlp_params, tile_info, constants, sbm)
             output_tile_sbuf_list = []
-            allocate_output_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                output_tile_sbuf_list,
-                sbm.alloc_heap,
-            )
+            if not late_output_alloc:
+                allocate_output_tensor_tile(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    output_tile_sbuf_list,
+                    sbm.alloc_heap,
+                )
 
             intermediate_dequant_scales_sbuf_list = []
             for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
@@ -460,6 +510,16 @@ def _mlp_cte_single_shard(
             )
 
             sbm.close_scope()  # intermediate_alive
+
+            if late_output_alloc:
+                allocate_output_tensor_tile(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    output_tile_sbuf_list,
+                    sbm.alloc_heap,
+                )
 
             down_proj_weights_sbuf_list = []
             allocate_down_projection_weights(
@@ -503,11 +563,10 @@ def _mlp_cte_single_shard(
                     sbm.pop_heap()
             for weight_buffer_idx in range(len(down_proj_weights_sbuf_list)):
                 sbm.pop_heap()
-            for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
-                sbm.pop_heap()  # intermediate_tensor_sbuf
-            if mlp_params.quant_params.is_quant_mx() or mlp_params.quant_params.is_quant_row_mx():
-                for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
-                    sbm.pop_heap()  # intermediate_dequant_scales_sbuf
+            # pop_heap frees the last heap allocation. With late_output_alloc the output tiles sit
+            # above the intermediates, so the intermediates are freed after the output tiles.
+            if not late_output_alloc:
+                _pop_intermediate_tiles(mlp_params, tile_info, sbm)
 
             if constants.sharded_dim == ShardedDim.INTERMEDIATE:
                 sync_down_proj_results_across_int_dim(
@@ -538,6 +597,8 @@ def _mlp_cte_single_shard(
 
             for bxs_subtile_idx in range(len(output_tile_sbuf_list)):
                 sbm.pop_heap()  # output_tile_sbuf
+            if late_output_alloc:
+                _pop_intermediate_tiles(mlp_params, tile_info, sbm)
 
             sbm.increment_section()  # mlp_cte_mx
 

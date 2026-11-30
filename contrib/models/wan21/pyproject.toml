@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-omni-neuron-contrib-wan21"
+version = "0.1.0"
+description = "Wan2.1 T2V and I2V on vLLM-Omni Neuron (contrib model)"
+requires-python = ">=3.10"
+# vllm-omni-neuron (the plugin this extends) comes from the Neuron image; it is not
+# declared here, so installing this package never replaces the image's Neuron stack.
+dependencies = []
+
+[project.entry-points."vllm_omni.general_plugins"]
+wan21_neuron = "wan21_neuron:register"
+
+[tool.setuptools]
+packages = ["wan21_neuron"]
+package-dir = { wan21_neuron = "src" }

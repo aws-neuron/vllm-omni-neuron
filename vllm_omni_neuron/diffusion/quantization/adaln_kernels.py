@@ -7,7 +7,7 @@ every attention / FFN / output projection with a single vendored NKI kernel
 also fuses the FP8 activation quantization into the same launch, emitting the ``H + 4`` packed
 layout the QKV kernel expects, so the separate ``row_quantize_packed`` pass disappears.
 
-Dispatch mirrors :func:`_wan_mlp` / :func:`_wan_o_proj`: :func:`_can_use_adaln_kernel` bundles
+Dispatch mirrors :func:`_wan_mlp` / :func:`o_proj`: :func:`_can_use_adaln_kernel` bundles
 every runnability condition, and the caller falls back to the unfused path when it returns False.
 """
 
@@ -16,8 +16,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-# Trn3 ROW_MX kernels run with LNC2 (matches row_mx_kernels.LNC).
-LNC = 2
+from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
+
+# The AdaLN kernel launches at NEURON_LOGICAL_NC_CONFIG (unset: 2). It shards over grid dims
+# (0, 1), so it also runs on one core at LNC 1 (the LingBot DiT's block norm sites).
 # Maximum hidden dimension the kernel supports (matches AdaLNQuantConstants.MAX_H).
 _MAX_HIDDEN = 16384
 _SUPPORTED_NORMS = ("layer_norm", "rms_norm", "none")
@@ -31,7 +33,9 @@ def _can_use_adaln_kernel(hidden: torch.Tensor, norm_type: str, quant: str) -> b
     paths). Same capability contract as :func:`_can_use_wan_mlp_kernel` otherwise: returns False
     (take the unfused fallback) when NKI kernels can't run here (CPU mode, fake-tensor tracing,
     kernels disabled — via ``can_run_kernel``), ``hidden`` has fewer than 2 dims, or the hidden
-    dimension exceeds ``_MAX_HIDDEN``.
+    dimension exceeds ``_MAX_HIDDEN``. Fewer token rows than the kernel's LNC programs
+    (``NEURON_LOGICAL_NC_CONFIG``) is a by-design fallback: the kernel cannot split them, and such
+    rows are too few to matter.
     """
     if quant == "mx":
         raise NotImplementedError(
@@ -43,12 +47,24 @@ def _can_use_adaln_kernel(hidden: torch.Tensor, norm_type: str, quant: str) -> b
     if norm_type not in _SUPPORTED_NORMS:
         raise ValueError(f"unsupported norm_type {norm_type!r}")
 
-    from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import can_run_kernel
+    from vllm_omni_neuron.diffusion.device import can_run_kernel
 
-    return can_run_kernel(hidden) and hidden.dim() >= 2 and hidden.shape[-1] <= _MAX_HIDDEN
+    if not can_run_kernel(hidden):
+        return record_kernel_choice("adaln", False, device_reason(hidden))
+    if hidden.dim() < 2 or hidden.shape[-1] > _MAX_HIDDEN:
+        return record_kernel_choice("adaln", False, "shape outside the kernel limits")
+    from vllm_omni_neuron import envs
+
+    if hidden.shape[-2] < (envs.NEURON_LOGICAL_NC_CONFIG or 2):
+        return record_kernel_choice(
+            "adaln", False, "fewer token rows than LNC programs", by_design=True
+        )
+    return record_kernel_choice("adaln", True, "eligible")
 
 
-def _eager_adaln(hidden, mul, add, *, eps, norm_type, quant, residual=None, gate=None):
+def _eager_adaln(
+    hidden, mul, add, *, eps, norm_type, quant, residual=None, gate=None, round_gated_product=False
+):
     """Unfused fallback: gated residual add, fp32 norm and modulation, then optional quantization.
 
     When ``residual`` is given, computes ``x = residual + gate * hidden`` (``gate`` may be ``None``
@@ -60,6 +76,8 @@ def _eager_adaln(hidden, mul, add, *, eps, norm_type, quant, residual=None, gate
     if residual is not None:
         if gate is not None:
             x = x * gate.float()
+            if round_gated_product:
+                x = x.type_as(hidden).float()
         x = x + residual.float()
         # Round to bf16 before normalizing (matches the pre-fusion ``.type_as`` and the kernel).
         residual_out = x.type_as(residual)
@@ -95,11 +113,23 @@ def adaln_modulate(
     ocp: bool = True,
     residual: torch.Tensor | None = None,
     gate: torch.Tensor | None = None,
+    fold_rows: bool = False,
+    round_gated_product: bool = False,
+    fold_mul: bool = True,
+    row_indices: torch.Tensor | None = None,
 ):
     """Fused ``Quantize(Norm(residual + gate * hidden) * mul + add)`` with an unfused fallback.
 
+    ``fold_rows`` selects the kernel's bit-identical few-row LayerNorm layout and
+    ``round_gated_product`` rounds ``gate * hidden`` to the hidden dtype before the residual add
+    (``AdaLNQuantKernelArgs``).
+
     ``hidden`` is ``[B, S, H]`` or ``[T, H]``; ``mul`` / ``add`` are ``[B, 1, H]`` (per-batch AdaLN
-    ``1 + scale`` / ``shift``), ``[H]`` (shared affine gamma / beta), or ``None``.
+    ``1 + scale`` / ``shift``), ``[H]`` (shared affine gamma / beta), ``[B, S, H]`` / ``[S, H]``
+    (one row per token, as MiniMax-H3 modulates), or ``None``.
+
+    ``row_indices`` (``[S]``, one table row per token) makes a multi-row ``mul`` / ``add`` /
+    ``gate`` a ``[T, H]`` table of distinct rows that the kernel gathers per token.
 
     When ``residual`` is ``None`` (the plain case), normalizes ``hidden`` directly and returns the
     modulated tensor (``quant="none"``) or the packed ``H + 4`` FP8 tensor (``quant="row"``), with
@@ -112,7 +142,20 @@ def adaln_modulate(
     never quantized) and ``modulated`` is the normalized+(quantized) activation.
     """
     have_residual = residual is not None
+    if row_indices is not None and any(
+        vec is not None and vec.dim() == 3 and vec.shape[1] > 1 for vec in (mul, add, gate)
+    ):
+        raise ValueError("row_indices takes [T, H] tables for mul / add / gate, not [B, S, H] rows")
     if not _can_use_adaln_kernel(hidden, norm_type, quant):
+        if row_indices is not None:
+            # Expand only what the kernel would gather (_is_table).
+            flat = row_indices.reshape(-1)
+            mul, add, gate = (
+                vec.index_select(0, flat)
+                if vec is not None and vec.dim() == 2 and vec.shape[0] > 1
+                else vec
+                for vec in (mul, add, gate)
+            )
         return _eager_adaln(
             hidden,
             mul,
@@ -122,9 +165,8 @@ def adaln_modulate(
             quant=quant,
             residual=residual,
             gate=gate,
+            round_gated_product=round_gated_product,
         )
-
-    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
         DtypeMode,
@@ -144,8 +186,13 @@ def adaln_modulate(
         }[norm_type],
         quantization_type=QuantizationType.ROW if quant == "row" else QuantizationType.NONE,
         eps=eps,
+        fold_rows=fold_rows,
+        round_gated_product=round_gated_product,
+        fold_mul=fold_mul,
     )
-    launch = wrap_nki(adaln_quant_kernel)[LNC]
+    from vllm_omni_neuron.lite_compat import wrap_nki_kernel
+
+    launch = wrap_nki_kernel(adaln_quant_kernel, supported_lnc=(1, 2))
     dtype_mode = DtypeMode.OCP if ocp else DtypeMode.NON_OCP
 
     hidden_3d = hidden.unsqueeze(0) if hidden.dim() == 2 else hidden
@@ -157,15 +204,21 @@ def adaln_modulate(
     # Both modes modulate in the hidden (compute) dtype: the PE broadcast-matmul consumes mul/add in
     # the compute dtype, and the normalized value is rounded to the output dtype (FP8 for ROW, BF16
     # for NONE) at the store. The gate stays fp32 (see _row) so the gated add matches the pre-fusion
-    # framework add (bf16 sub-layer output * fp32 gate, accumulated in fp32).
+    # framework add (bf16 sub-layer output * fp32 gate, accumulated in fp32); a per-row gate keeps
+    # its dtype, since the kernel accumulates in fp32 either way.
     mod_dtype = hidden_3d.dtype
+    gate_dtype = (
+        gate.dtype if gate is not None and gate.dim() > 1 and gate.shape[-2] > 1 else torch.float32
+    )
 
     def _row(vec, b, dtype=None):
-        # mul/add/gate are [B, 1, H] (per-batch) or [H]/[1, H] (shared); return the [1, H] slice.
+        # mul/add/gate are [B, 1, H] (per-batch), [H]/[1, H] (shared), [B, S, H]/[S, H] (per
+        # row), or a [T, H] table; return the [1, H] slice, the [S, H] rows or the table.
         if vec is None:
             return None
-        return (vec[b] if vec.dim() == 3 else vec).reshape(1, hidden_dim).to(dtype or mod_dtype)
+        return (vec[b] if vec.dim() == 3 else vec).reshape(-1, hidden_dim).to(dtype or mod_dtype)
 
+    indices = None if row_indices is None else row_indices.reshape(-1, 1).to(torch.int32)
     outs = []
     residual_outs = []
     for b in range(hidden_3d.shape[0]):
@@ -177,7 +230,8 @@ def adaln_modulate(
                 add=_row(add, b),
                 dtype_mode=dtype_mode,
                 residual=residual_3d[b].contiguous(),
-                gate=_row(gate, b, dtype=torch.float32),
+                gate=_row(gate, b, dtype=gate_dtype),
+                row_indices=indices,
             )
             residual_outs.append(residual_out_b.unsqueeze(0))
             outs.append(out_b.unsqueeze(0))
@@ -189,6 +243,7 @@ def adaln_modulate(
                     mul=_row(mul, b),
                     add=_row(add, b),
                     dtype_mode=dtype_mode,
+                    row_indices=indices,
                 ).unsqueeze(0)
             )
 

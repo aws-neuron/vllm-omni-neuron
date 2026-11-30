@@ -1,0 +1,28 @@
+# TeaCache for 480p_t2v (CFG, guidance 6.0) — 64-core, 480x848 / 121 frames.
+#
+# hunyuan_stage_tp4cp8cfg2_121f.yaml (TP4 x CP8 x CFG2) plus `cache_backend` and `cache_config`.
+# Each CFG replica keeps its own branch's cache state; both see the same latents and timestep, so they
+# take the same skip decisions.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 480
+      width: 848
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      cache_backend: tea_cache
+      cache_config:
+        rel_l1_thresh: 0.08
+        coefficients: [0.0, -264.9579017055574, 84.08423741266017, -5.69248405237447, 0.12980039672456406]
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 8
+        cfg_parallel_size: 2

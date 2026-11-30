@@ -1,16 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compatibility boundary for libtorch-neuronx-lite runtime APIs.
 
-The root package and ``compile.platform`` are public APIs. Device counting,
-``nki_op``, and mesh-registry updates require private ``_compiler`` APIs; keep
-those imports here so callers do not depend on the wheel's internal package
-layout.
+The root package and ``compile.platform`` are public APIs. Device counting and
+mesh-registry updates require private ``_compiler`` APIs; keep those imports here
+so callers do not depend on the wheel's internal package layout.
 """
 
-import os
-from collections.abc import Callable, Iterable
 from importlib import import_module
-from typing import Any
 
 from vllm_omni_neuron import envs
 
@@ -77,21 +73,6 @@ def ensure_neuron_amp_device_module() -> None:
         module.get_amp_supported_dtype = lambda: [torch.bfloat16, torch.float16]
 
 
-if is_lite_runtime():
-    # Lite's ShardIndexInjection pass appends a vocab_shard_index placeholder to every
-    # graph it rewrites, but nothing supplies it at execution time, so execution fails
-    # with "Failed to schedule neff execution. status=2 message=Invalid". The pass is
-    # redundant here: the only vocab-sharded module is the text encoder's
-    # VocabDimShardedEmbedding2D, which already makes its NEFF rank-independent by
-    # taking the rank as an explicit dynamic input (umt5_encoder.py:594).
-    #
-    # Set at import rather than in initialize(): it must land before the first compile,
-    # and initialize() runs only from NeuronDiffusionWorker. Test harnesses that drive
-    # the pipeline through MPExecutor never call it, but everything importing this
-    # module's is_lite_runtime gets the flag. setdefault so an explicit value wins.
-    os.environ.setdefault("TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE", "1")
-
-
 def device_count() -> int:
     """Return the visible NeuronCore count via the private compiler API."""
     compiler = import_module(_LITE_COMPILER_MODULE)
@@ -104,25 +85,27 @@ def get_platform_target() -> str:
     return platform.get_platform_target()
 
 
+def get_platform_family() -> str:
+    """Return the target's hardware family via the public Lite platform API."""
+    platform = import_module(_LITE_PLATFORM_MODULE)
+    return platform.normalize_target_family(platform.get_platform_target())
+
+
+# Platform targets of the Trn3 generation. Pre-release Trn3 hardware reports "trn3pre" and
+# must be compiled for that target; code that only needs "is this Trn3?" uses
+# is_trn3_platform().
+TRN3_PLATFORM_TARGETS = frozenset({"trn3", "trn3pre"})
+
+
+def is_trn3_platform(target: str) -> bool:
+    """True for any Trn3 silicon revision."""
+    return target in TRN3_PLATFORM_TARGETS
+
+
 def get_hbm_memory_gb(target: str, default: int) -> int:
     """Return per-core HBM capacity via the public Lite platform API."""
     platform = import_module(_LITE_PLATFORM_MODULE)
     return platform.HBM_MEMORY_GB.get(target, default)
-
-
-def nki_op(
-    name: str,
-    fn: Callable[..., Any] | None = None,
-    mutates_args: str | Iterable[str] = (),
-) -> Callable[..., Any]:
-    """Register a custom NKI operator via the private compiler API."""
-    compiler = import_module(_LITE_COMPILER_MODULE)
-    # TODO: Investigate the NKI scheduling regression; this policy is a workaround.
-    if name == "wan_transformer::attention_cte":
-        from vllm_omni_neuron.nki_compat import install_wan_attention_compile_policy
-
-        install_wan_attention_compile_policy()
-    return compiler.nki_op(name, fn, mutates_args=mutates_args)
 
 
 def register_process_group_replica_groups(

@@ -219,7 +219,14 @@ class NeuronUMT5SelfAttention(nn.Module):
         eps: float,
         dtype=None,
         tp_group=None,
+        has_relative_bias: bool = True,
     ):
+        """Build the TP-sharded projections.
+
+        Args:
+            has_relative_bias: Build this layer's relative position bias table. False for
+                callers that pass a shared ``position_bias`` to :meth:`forward`.
+        """
         super().__init__()
         self.d_kv = d_kv
         inner_dim = num_heads * d_kv
@@ -252,18 +259,28 @@ class NeuronUMT5SelfAttention(nn.Module):
         )
 
         # Per-layer relative position bias (sharded per rank)
-        self.relative_attention_bias = NeuronUMT5RelativePositionBias(
-            num_buckets=num_buckets,
-            num_heads=num_heads,
-            num_heads_per_rank=self.num_heads_per_rank,
-            tp_rank=tp_rank,
-            max_distance=max_distance,
-            dtype=dtype,
-        )
+        if has_relative_bias:
+            self.relative_attention_bias = NeuronUMT5RelativePositionBias(
+                num_buckets=num_buckets,
+                num_heads=num_heads,
+                num_heads_per_rank=self.num_heads_per_rank,
+                tp_rank=tp_rank,
+                max_distance=max_distance,
+                dtype=dtype,
+            )
 
     def forward(
-        self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Attention over ``[B, T, d_model]``; ``position_bias`` overrides this layer's bias table.
+
+        Args:
+            attention_mask: Additive mask broadcast to ``[B, heads, T, T]``, added to the bias.
+            position_bias: Precomputed ``[1, heads_per_rank, T, T]`` bias shared across layers.
+        """
         batch_size, seq_length, _ = hidden_states.shape
 
         # Project Q, K, V → [B, T, num_heads_per_rank * d_kv]
@@ -280,7 +297,10 @@ class NeuronUMT5SelfAttention(nn.Module):
         scores = torch.matmul(q, k.transpose(3, 2))
 
         # Add relative position bias
-        position_bias = self.relative_attention_bias(seq_length, seq_length, device=scores.device)
+        if position_bias is None:
+            position_bias = self.relative_attention_bias(
+                seq_length, seq_length, device=scores.device
+            )
         if attention_mask is not None:
             position_bias = position_bias + attention_mask
         scores = scores + position_bias
@@ -309,7 +329,13 @@ class NeuronUMT5GatedFFN(nn.Module):
     RowParallelLinear with all-reduce.
     """
 
-    def __init__(self, d_model: int, d_ff: int, dtype=None, tp_group=None):
+    def __init__(self, d_model: int, d_ff: int, dtype=None, tp_group=None, wo_dtype=None):
+        """Build the TP-sharded projections.
+
+        Args:
+            wo_dtype: dtype of the down projection; defaults to ``dtype``. When it differs, the
+                gated activation is cast to it before ``wo`` (HF T5 v1.1 ``_keep_in_fp32_modules``).
+        """
         super().__init__()
         self.wi_0 = ColumnParallelLinear(
             d_model, d_ff, bias=False, gather_output=False, dtype=dtype, tp_group=tp_group
@@ -318,7 +344,12 @@ class NeuronUMT5GatedFFN(nn.Module):
             d_model, d_ff, bias=False, gather_output=False, dtype=dtype, tp_group=tp_group
         )
         self.wo = RowParallelLinear(
-            d_ff, d_model, bias=False, input_is_parallel=True, dtype=dtype, tp_group=tp_group
+            d_ff,
+            d_model,
+            bias=False,
+            input_is_parallel=True,
+            dtype=dtype if wo_dtype is None else wo_dtype,
+            tp_group=tp_group,
         )
         # Use the exact same activation as HF's UMT5DenseGatedActDense
         self.act = NewGELUActivation()
@@ -326,6 +357,8 @@ class NeuronUMT5GatedFFN(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_gelu = self.act(self.wi_0(hidden_states))
         hidden_states = hidden_gelu * self.wi_1(hidden_states)
+        if hidden_states.dtype != self.wo.weight.dtype:
+            hidden_states = hidden_states.to(self.wo.weight.dtype)
         return self.wo(hidden_states)
 
 
@@ -385,6 +418,24 @@ class NeuronUMT5EncoderBlock(nn.Module):
 # =========================================================================
 # Full Encoder + Wrapper
 # =========================================================================
+
+
+def t5_block_mappings(i: int) -> dict[str, str]:
+    """Parameter-to-checkpoint keys of encoder block ``i`` shared by the T5 and UMT5 loaders.
+
+    Covers the attention projections, both layer norms and the gated FFN; the relative position
+    bias is mapped by each loader (one table per layer in UMT5, one shared table in T5).
+    """
+    src = f"encoder.block.{i}"
+    mappings = {
+        f"blocks.{i}.self_attn.{proj}.weight": f"{src}.layer.0.SelfAttention.{proj}.weight"
+        for proj in ("q", "k", "v", "o")
+    }
+    mappings[f"blocks.{i}.attn_norm.weight"] = f"{src}.layer.0.layer_norm.weight"
+    for proj in ("wi_0", "wi_1", "wo"):
+        mappings[f"blocks.{i}.ffn.{proj}.weight"] = f"{src}.layer.1.DenseReluDense.{proj}.weight"
+    mappings[f"blocks.{i}.ffn_norm.weight"] = f"{src}.layer.1.layer_norm.weight"
+    return mappings
 
 
 class NeuronTextEncoderWrapper(nn.Module):
@@ -504,26 +555,10 @@ class NeuronTextEncoderWrapper(nn.Module):
             )
 
         for i in range(len(self.blocks)):
-            # Attention Q/K/V/O
-            for proj in ("q", "k", "v", "o"):
-                mappings[f"blocks.{i}.self_attn.{proj}.weight"] = (
-                    f"encoder.block.{i}.layer.0.SelfAttention.{proj}.weight"
-                )
-            # Relative position bias
+            mappings.update(t5_block_mappings(i))
             mappings[f"blocks.{i}.self_attn.relative_attention_bias.weight"] = (
                 f"encoder.block.{i}.layer.0.SelfAttention.relative_attention_bias.weight"
             )
-            # Attention norm
-            mappings[f"blocks.{i}.attn_norm.weight"] = (
-                f"encoder.block.{i}.layer.0.layer_norm.weight"
-            )
-            # FFN
-            for proj in ("wi_0", "wi_1", "wo"):
-                mappings[f"blocks.{i}.ffn.{proj}.weight"] = (
-                    f"encoder.block.{i}.layer.1.DenseReluDense.{proj}.weight"
-                )
-            # FFN norm
-            mappings[f"blocks.{i}.ffn_norm.weight"] = f"encoder.block.{i}.layer.1.layer_norm.weight"
 
         # Final norm
         mappings["final_norm.weight"] = "encoder.final_layer_norm.weight"

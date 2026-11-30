@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from transformers import AutoTokenizer
+from vllm_omni.config.stage_config import DiffusionStageRole, resolve_diffusion_stage_role
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
@@ -686,6 +687,17 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
             raise NotImplementedError("DMD Wan checkpoints are not supported on Neuron")
 
         self.boundary_ratio = od_config.boundary_ratio
+
+        # vllm-omni 0.32's inherited forward() branches on self.stage_role. Neuron loads
+        # every component on every stage, so only the undisaggregated FULL role runs.
+        self.stage_role = resolve_diffusion_stage_role(
+            getattr(od_config, "stage_role", None),
+            getattr(od_config, "model_stage", None),
+        )
+        if self.stage_role != DiffusionStageRole.FULL:
+            raise NotImplementedError(
+                f"Diffusion stage role {self.stage_role.value!r} is not supported on Neuron"
+            )
 
         # Determine which transformers to load
         load_transformer = self.boundary_ratio != 1.0 if self.boundary_ratio is not None else True

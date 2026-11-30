@@ -15,11 +15,8 @@ import math
 import os
 import tempfile
 from dataclasses import dataclass
-from functools import cache
 from typing import Any
 
-import nki
-import nki.language as nl
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -27,23 +24,14 @@ import torch.nn.functional as F
 import vllm_neuron.functional as NF
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.normalization import FP32LayerNorm
-from nkilib.core.attention.attention_cte import attention_cte
-from nkilib.core.mlp.mlp import mlp as nkilib_mlp
-from nkilib.core.output_projection.output_projection_cte import output_projection_cte
-from nkilib.core.utils.common_types import (
-    ActFnType,
-    DtypeMode,
-    NormType,
-    QuantizationType,
-)
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
-    SafetensorsWeightLoader,
     fused_qkv_weight_loader,
     get_weight_loader,
     set_weight_loader,
@@ -57,10 +45,38 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanTimeTextImageEmbedding,
 )
 
+from vllm_omni_neuron.diffusion.attention.cp_attention import (
+    cp_self_attention,
+    nki_attend,
+    o_proj,
+)
+from vllm_omni_neuron.diffusion.device import can_run_kernel, resolve_can_run_kernel
 from vllm_omni_neuron.diffusion.distributed.parallel_state import register_replica_groups
+from vllm_omni_neuron.diffusion.distributed.sequence_parallel import (
+    sp_all_gather_seq,
+    sp_entry,
+    sp_exit,
+    sp_padded_len,
+)
+from vllm_omni_neuron.diffusion.distributed.tp_loaders import (
+    cast_weight_loader,
+    col_bias_loader,
+    col_weight_loader,
+    deinterleaved_fused_qkv_bias_loader,
+    deinterleaved_fused_qkv_weight_loader,
+    fused_qkv_bias_loader,
+    qk_norm_gamma_loader,
+    row_bias_loader,
+    row_weight_loader,
+)
+from vllm_omni_neuron.diffusion.layers.feed_forward import TPFeedForward
 from vllm_omni_neuron.diffusion.layers.rope import (
     WanRotaryPosEmbed,
     apply_rotary_emb_wan,
+)
+from vllm_omni_neuron.diffusion.layers.rope_rotate_half import (
+    apply_rotate_half_rope,
+    rope_rotate_half_caches,
 )
 from vllm_omni_neuron.diffusion.quantization.adaln_kernels import adaln_modulate
 from vllm_omni_neuron.diffusion.quantization.comfy_fp8_checkpoint import (
@@ -76,318 +92,7 @@ from vllm_omni_neuron.diffusion.quantization.dequant_loaders import (
     dequant_replicated_weight_loader,
     dequant_transposed_sharded_weight_loader,
 )
-from vllm_omni_neuron.lite_compat import nki_op, wrap_nki_kernel
-
-
-@nki.jit
-def _wan_attention_kernel(q, k, v):
-    """Non-causal flash attention with a **d-major** output (``tp_out=True``).
-
-    Takes ``[BN, S, D]`` q/k/v and returns ``[BN, D, S_q]`` rather than
-    ``[BN, S_q, D]``, because every consumer of Wan attention is an o-projection
-    kernel that wants ``[B, N, D, S]`` — so emitting d-major here removes an HBM
-    transpose of the whole attention output at each call site.
-
-    ``tp_out`` only swaps which MM2 operand is stationary (both orientations need
-    the same internal P-transpose), so the added in-kernel cost is just a 128xD
-    ``nc_transpose`` of the softmax reciprocal per Q group.
-    """
-    return attention_cte(
-        q=q,
-        k=k,
-        v=v,
-        scale=1.0,
-        causal_mask=False,
-        tp_q=True,
-        tp_k=True,
-        tp_out=True,
-        cache_softmax=False,
-        softmax_dtype=nl.float32,
-        mm_out_dtype=nl.float32,
-    )
-
-
-def _resolve_can_run_kernel():
-    """Resolve the kernel gate from the installed vLLM-Neuron stack."""
-    try:
-        from vllm_neuron.utils.neuron_utils import can_run_kernel
-    except ModuleNotFoundError as error:
-        if error.name != "vllm_neuron.utils.neuron_utils":
-            raise
-        from vllm_neuron.nki.nki_hop import can_run_kernel
-
-    return can_run_kernel
-
-
-@cache
-def _can_run_kernel_impl():
-    return _resolve_can_run_kernel()
-
-
-def can_run_kernel(tensor):
-    """Run the import-safe kernel availability gate."""
-    return _can_run_kernel_impl()(tensor)
-
-
-@nki_op("wan_transformer::attention_cte")
-def _wan_nki_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-) -> torch.Tensor:
-    return wrap_nki_kernel(_wan_attention_kernel, supported_lnc=(2,))(q, k, v)
-
-
-MAX_O_PROJ_HEADS = 17
-
-
-def _can_use_wan_o_proj_kernel(
-    active: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-) -> bool:
-    if not can_run_kernel(active):
-        return False
-
-    if active.dim() != 4 or weight.dim() != 2:
-        return False
-
-    B, N, D, S = active.shape
-    ND, H = weight.shape
-
-    if bias.dim() != 2 or bias.shape != (1, H):
-        return False
-
-    return (
-        N * D == ND
-        and N <= MAX_O_PROJ_HEADS
-        and D <= 128
-        and H <= 16384 + 4321
-        and B * S <= 128 * 1024
-        and H % 2 == 0
-    )
-
-
-@nki.jit
-def _wan_o_proj_kernel(
-    active,
-    weight,
-    bias,
-):
-    """Wan output projection using the NKI-Lib CTE kernel.
-
-    Input:
-        active: [B, N, D, S]
-        weight: [N*D, H]
-        bias:   [1, H]
-
-    Output:
-        [B, S, H]
-    """
-    return output_projection_cte(
-        active,
-        weight,
-        bias,
-        QuantizationType.NONE,
-        None,
-        None,
-    )
-
-
-@nki_op("wan_transformer::output_projection_cte")
-def _wan_nki_o_proj(
-    active: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-) -> torch.Tensor:
-    # Match the LNC=2 launch used by vllm_neuron.functional.o_proj.
-    return wrap_nki_kernel(_wan_o_proj_kernel, supported_lnc=(2,))(
-        active,
-        weight,
-        bias,
-    )
-
-
-def _wan_o_proj(
-    active: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-) -> torch.Tensor:
-    if _can_use_wan_o_proj_kernel(active, weight, bias):
-        return _wan_nki_o_proj(active, weight, bias)
-
-    B, N, D, S = active.shape
-    x = active.reshape(B, N * D, S).transpose(1, 2)
-    return torch.matmul(x, weight) + bias
-
-
-@nki.jit
-def _wan_mlp_kernel(
-    hidden,
-    up_weight,
-    down_weight,
-    up_bias,
-    down_bias,
-):
-    """
-    Wan FFN:
-        output = GELU_tanh(hidden @ up_weight + up_bias)
-                 @ down_weight + down_bias
-
-    Input:
-        hidden:      [B, T, H]
-        up_weight:   [H, I]
-        down_weight: [I, H_out]
-        up_bias:     [1, I]
-        down_bias:   [1, H_out]
-
-    Output:
-        [B, T, H_out]
-    """
-    return nkilib_mlp(
-        hidden_tensor=hidden,
-        # The kernel requires a gate weight argument even when skip_gate_proj=True.
-        # It is unused, so reuse up_weight.
-        gate_proj_weights_tensor=up_weight,
-        up_proj_weights_tensor=up_weight,
-        down_proj_weights_tensor=down_weight,
-        normalization_weights_tensor=None,
-        # gate bias is also unused when skip_gate_proj=True.
-        gate_proj_bias_tensor=up_bias,
-        up_proj_bias_tensor=up_bias,
-        down_proj_bias_tensor=down_bias,
-        normalization_bias_tensor=None,
-        fused_add_tensor=None,
-        store_fused_add_result=False,
-        activation_fn=ActFnType.GELU_Tanh_Approx,
-        normalization_type=NormType.NO_NORM,
-        quantization_type=QuantizationType.NONE,
-        gate_w_scale=None,
-        up_w_scale=None,
-        down_w_scale=None,
-        gate_up_in_scale=None,
-        down_in_scale=None,
-        quant_clipping_bound=0.0,
-        output_dtype=None,
-        store_output_in_sbuf=False,
-        eps=1e-6,
-        skip_gate_proj=True,
-        # Match the configuration used by NF.mlp.
-        use_tkg_gate_up_proj_column_tiling=True,
-        use_tkg_down_proj_column_tiling=True,
-        use_tkg_down_proj_optimized_layout=False,
-        gate_clamp_upper_limit=None,
-        gate_clamp_lower_limit=None,
-        up_clamp_upper_limit=None,
-        up_clamp_lower_limit=None,
-        force_cte_mode=False,
-        dtype_mode=DtypeMode.AUTO,
-    )
-
-
-@nki_op("wan_transformer::mlp")
-def _wan_nki_mlp(
-    hidden: torch.Tensor,
-    up_weight: torch.Tensor,
-    down_weight: torch.Tensor,
-    up_bias: torch.Tensor,
-    down_bias: torch.Tensor,
-) -> torch.Tensor:
-    return wrap_nki_kernel(_wan_mlp_kernel, supported_lnc=(2,))(
-        hidden,
-        up_weight,
-        down_weight,
-        up_bias,
-        down_bias,
-    )
-
-
-# nkilib MLP kernel constraints, mirrored from
-# vllm_neuron.functional.mlp._can_use_kernel for the grid=2 (lnc=2) launch. The
-# Wan kernel runs skip_gate_proj=True (up -> GELU_tanh -> down), so only the
-# up/down projection dims are constrained.
-_MLP_TKG_BS_SEQLEN_THRESHOLD = 128
-_MLP_SRC_PROJ_INT_DIM_TILE_SIZE = 512
-_MLP_NUM_HW_PSUM_BANKS = 8
-
-
-def _can_use_wan_mlp_kernel(
-    hidden: torch.Tensor,
-    up_weight: torch.Tensor,
-    *operands: torch.Tensor,
-) -> bool:
-    """Whether the nkilib MLP kernel can run for these Wan FFN inputs.
-
-    Same contract as :func:`_can_use_wan_o_proj_kernel`: returns False (so the
-    caller takes the torch fallback) when NKI kernels can't run on this device
-    (CPU mode, native fake-tensor tracing, or kernels disabled — via
-    ``can_run_kernel``) or when the dimensions violate the grid=2 tiling rules:
-
-    * Hidden dim ``H`` must be 128-aligned.
-    * **TKG mode** (``B * T <= 128``): ``H`` is sharded across 2 cores, so
-      ``H // 128`` must be even, i.e. ``H % 256 == 0``.
-    * **CTE mode** (``B * T > 128``): intermediate-dim tiles must fit the PSUM banks —
-      ``ceil(I / 512) <= 8``.
-    * Every operand must share ``hidden``'s dtype, and that dtype must not be fp32.
-      nkilib advertises fp32 input but silently downgrades compute to bf16 for it
-      (``mlp_cte_constants._get_compute_data_type``: ``io_type == float32 -> bfloat16``),
-      and then loads the tile with ``nisa.dma_transpose``, which cannot convert dtype —
-      so an fp32 operand aborts the kernel with "dma_transpose src and dst types should
-      match, got src.dtype=float32, dst.dtype=bfloat16". Reproduced on trn2.48xlarge
-      at ``[1, 4096, 5120] x [5120, 3456]``.
-
-    ``hidden`` is ``[B, T, H]`` and ``up_weight`` is ``[H, I]`` (see
-    :func:`_wan_mlp_kernel`). The Wan FFN always passes biases, so the nkilib
-    I-sharding fast path (bias-free only) never applies and is not modeled here.
-    """
-    if not can_run_kernel(hidden):
-        return False
-
-    # fp32 has no working path through the kernel (see the dtype rule above), and a mixed
-    # set of operands hits the same dma_transpose dtype check on whichever one differs.
-    dtypes = tuple(t.dtype for t in (hidden, up_weight, *operands) if t is not None)
-    if hidden.dtype == torch.float32 or any(dt != hidden.dtype for dt in dtypes):
-        return False
-
-    if hidden.dim() != 3 or up_weight.dim() != 2:
-        return False
-
-    B, T, H = hidden.shape
-    tokens = B * T
-    inner_dim = up_weight.shape[1]
-
-    if H % 128 != 0:
-        return False
-
-    if tokens <= _MLP_TKG_BS_SEQLEN_THRESHOLD:
-        # TKG: hidden dim sharded across 2 cores, H // 128 must be even.
-        return H % 256 == 0
-
-    # CTE: PSUM-bank constraint on the intermediate dimension.
-    return math.ceil(inner_dim / _MLP_SRC_PROJ_INT_DIM_TILE_SIZE) <= _MLP_NUM_HW_PSUM_BANKS
-
-
-def _wan_mlp(
-    hidden: torch.Tensor,
-    up_weight: torch.Tensor,
-    down_weight: torch.Tensor,
-    up_bias: torch.Tensor,
-    down_bias: torch.Tensor,
-) -> torch.Tensor:
-    """Wan FFN via the NKI MLP kernel with a torch fallback.
-
-    Mirrors :func:`_wan_o_proj`: use the kernel when
-    :func:`_can_use_wan_mlp_kernel` allows, otherwise compute
-    ``GELU_tanh(hidden @ up_weight + up_bias) @ down_weight + down_bias`` in
-    torch (matching the kernel's ``ActFnType.GELU_Tanh_Approx``).
-    """
-    if _can_use_wan_mlp_kernel(hidden, up_weight, down_weight, up_bias, down_bias):
-        return _wan_nki_mlp(hidden, up_weight, down_weight, up_bias, down_bias)
-
-    up = torch.matmul(hidden, up_weight) + up_bias
-    up = F.gelu(up, approximate="tanh")
-    return torch.matmul(up, down_weight) + down_bias
-
+from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
 
 logger = logging.getLogger(__name__)
 
@@ -436,7 +141,7 @@ def _validate_native_fp8_platform(native_fp8_modules: frozenset[str]) -> None:
     if not native_fp8_modules:
         return
 
-    from vllm_omni_neuron.lite_compat import get_platform_target
+    from vllm_omni_neuron.lite_compat import get_platform_target, is_trn3_platform
 
     try:
         target = get_platform_target()
@@ -445,11 +150,23 @@ def _validate_native_fp8_platform(native_fp8_modules: frozenset[str]) -> None:
             "native ROW_MX kernels require a detectable Trn3 platform; "
             "use modules_to_not_convert=['attn1', 'attn2', 'ffn'] for CPU dequantization"
         ) from exc
-    if target != "trn3":
+    if not is_trn3_platform(target):
         raise ValueError(
             f"native ROW_MX kernels require Trn3, got platform target {target!r}; "
             "use modules_to_not_convert=['attn1', 'attn2', 'ffn'] for CPU dequantization"
         )
+
+
+def _shard_rope_freqs(freqs: torch.Tensor, lane: int, group: GroupCoordinator) -> torch.Tensor:
+    """shard_select a [1, S, 1, D] RoPE table on S, gathering whole rows.
+
+    Wan's tables hold each angle on two adjacent lanes, and the consumers read one lane of each
+    pair (cos lanes 0::2, sin lanes 1::2). Sharding the full table lets the compiler fold that
+    stride into shard_select's gather, which then moves one 4-byte value per descriptor (about
+    2.5 ms per 480p four-layer graph). Sharding the distinct angles and duplicating them back
+    gathers contiguous rows and gives the same tensor.
+    """
+    return shard_select(freqs[..., lane::2], 1, group).repeat_interleave(2, dim=-1)
 
 
 @dataclass
@@ -461,7 +178,7 @@ class WanConfig:
     the ComfyUI FP8 checkpoint; ``modules_to_not_convert`` selects which projection
     groups are CPU-dequantized rather than executed through native ROW_MX kernels.
 
-    CP self-attention runs the ring-attention NKI kernel (see :func:`wan_cp_self_attention`),
+    CP self-attention runs the ring-attention NKI kernel (see :func:`cp_self_attention`),
     which keeps K/V local and rotates it around the CP group. Where the kernel cannot run at
     all (CPU mode, fake-tensor tracing, NKI kernels disabled) it falls back to all-gather +
     flash — a capability check, not a setting.
@@ -488,346 +205,129 @@ class WanConfig:
 
 
 # ===================================================================
-# Weight loader helpers
-# ===================================================================
-
-
-def _cast_weight_loader(loader, dtype, name: str, logged_casts: set):
-    """Cast a loader's output to dtype, logging each cast once per weight type.
-
-    Args:
-        logged_casts: Cast keys already logged, shared across this checkpoint's parameters.
-    """
-    weight_type = ".".join("*" if part.isdigit() else part for part in name.split("."))
-
-    def transform(slices, rank):
-        tensor = loader.load(slices, rank)
-        cast_key = (weight_type, tensor.dtype, dtype)
-        if tensor.dtype != dtype and cast_key not in logged_casts:
-            logged_casts.add(cast_key)
-            logger.info(
-                "Casting weight %s from checkpoint dtype %s to parameter dtype %s", *cast_key
-            )
-        return tensor.to(dtype)
-
-    return SafetensorsWeightLoader(transform=transform)
-
-
-def _fused_qkv_bias_loader(q_size, kv_size):
-    """Fuse and shard Q, K, V bias tensors (1D variant of fused_qkv_weight_loader)."""
-
-    def transform(slices, rank):
-        assert len(slices) == 3
-        parts = []
-        for sl, size in zip(slices, [q_size, kv_size, kv_size]):
-            start = rank * size
-            parts.append(sl[start : start + size])
-        return torch.cat(parts, dim=0)
-
-    return SafetensorsWeightLoader(transform=transform)
-
-
-def _col_weight_loader(shard_size, num_shards):
-    """Column-parallel weight loader: shard output dim (transposed storage)."""
-    return sharding_weight_loader(
-        shard_dim=1,
-        shard_size=shard_size,
-        num_shards=num_shards,
-        is_storage_transposed=True,
-    )
-
-
-def _col_bias_loader(shard_size, num_shards):
-    """Column-parallel bias loader: shard along dim 0."""
-    return sharding_weight_loader(shard_dim=0, shard_size=shard_size, num_shards=num_shards)
-
-
-def _row_weight_loader(shard_size, num_shards):
-    """Row-parallel weight loader: shard input dim (transposed storage)."""
-    return sharding_weight_loader(
-        shard_dim=0,
-        shard_size=shard_size,
-        num_shards=num_shards,
-        is_storage_transposed=True,
-    )
-
-
-def _row_bias_loader(scale, size):
-    """Row-parallel bias loader: divide by tp_size for pre-scaled bias pattern.
-
-    Each rank adds bias/tp_size before all_reduce. After the sum-reduce across
-    tp_size ranks, the net bias contribution is exactly the original bias.
-    Follows the GPT-OSS scaled_bias_loader pattern from vllm-neuron.
-    """
-
-    def transform(slices, rank):
-        assert len(slices) == 1
-        tensor = slices[0][:] / scale
-        pad_amount = size - tensor.shape[-1]
-        if pad_amount > 0:
-            tensor = F.pad(tensor, (0, pad_amount))
-        return tensor
-
-    return SafetensorsWeightLoader(transform=transform)
-
-
-# ===================================================================
-# NKI kernel helpers
-# ===================================================================
-
-
-# attention_cte kernel constraints, mirrored from
-# vllm_neuron.functional.attention.attention_cte._can_use_flash_attention_kernel.
-# The kernel folds the leading [B, N] dims into a single batch, so the effective
-# batch it sees is B * N.
-_ATTN_MAX_BS = 512
-_ATTN_MAX_SEQLEN = 131072
-_ATTN_MAX_HEAD_DIM = 128
-
-
-def _can_use_wan_attention_kernel(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-) -> bool:
-    """Whether the NKI ``attention_cte`` kernel can run for these Wan inputs.
-
-    Same contract as :func:`_can_use_wan_o_proj_kernel`: returns False (so the
-    caller takes the torch fallback) when NKI kernels can't run on this device
-    (CPU mode, native fake-tensor tracing, or kernels disabled — via
-    ``can_run_kernel``) or when the reshaped ``[B*N, S, D]`` operands exceed the
-    kernel's batch / sequence / head-dim tiling limits.
-    """
-    if not can_run_kernel(value):
-        return False
-
-    # query/key/value are 4D [B, N, S, D]; the kernel folds B*N into its batch.
-    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
-        return False
-
-    B, N, S_q, D = query.shape
-    S_k = key.shape[2]
-
-    if B * N > _ATTN_MAX_BS:
-        return False
-    if S_q > _ATTN_MAX_SEQLEN or S_k > _ATTN_MAX_SEQLEN:
-        return False
-    if D > _ATTN_MAX_HEAD_DIM:
-        return False
-
-    return True
-
-
-def _torch_attend(query, key, value, scale):
-    """PyTorch fallback for :func:`_nki_attend` (non-causal softmax attention).
-
-    Matches the ``attention_cte`` math used by :func:`_wan_attention_kernel`
-    (``causal_mask=False``): ``softmax(scale * Q @ K^T) @ V`` with Q/K/V in the
-    ``[B, N, S, D]`` layout. Softmax runs in float32 for parity with the kernel's
-    ``softmax_dtype=nl.float32`` before casting back to the input dtype.
-    """
-    scores = torch.matmul(query.float() * scale, key.float().transpose(-2, -1))
-    attn = torch.softmax(scores, dim=-1)
-    return torch.matmul(attn, value.float()).to(query.dtype)
-
-
-def _nki_attend(query, key, value, scale):
-    """Non-causal flash attention over ``[B, N, S, D]`` q/k/v, with a torch fallback.
-
-    Returns **d-major** ``[B, N, D, S_q]`` — the layout the o-projection kernels
-    consume — straight from the kernel (``tp_out=True``, see
-    :func:`_wan_attention_kernel`) rather than transposing the output afterwards.
-    """
-    if not _can_use_wan_attention_kernel(query, key, value):
-        return _torch_attend(query, key, value, scale).transpose(2, 3).contiguous()
-
-    B, N, S_q, D = query.shape
-    S_k = key.shape[2]
-
-    # Wrapper configuration:
-    # tp_q=True  -> [BN, S_q, D]
-    # tp_k=True  -> [BN, S_k, D]
-    # tp_out=True -> [BN, D, S_q]
-    q_3d = (query.reshape(B * N, S_q, D) * scale).contiguous()
-    k_3d = key.reshape(B * N, S_k, D).contiguous()
-    v_3d = value.reshape(B * N, S_k, D).contiguous()
-
-    return _wan_nki_attention(q_3d, k_3d, v_3d).reshape(B, N, D, S_q)
-
-
-def _nf_ring_attend(
-    query,
-    key,
-    value,
-    replica_groups,
-    num_workers,
-    scale,
-):
-    """Ring attention via the NKI ``ring_attention_const_max_fwd`` kernel.
-
-    The kernel needs no online-max pass: it bounds the softmax maximum at one value per
-    query row from the Cauchy–Schwarz L2 bound on the scaled scores,
-    ``c_i = scale·‖q_i‖·max_j‖k_j‖``. Query rows do not rotate through the ring, so every
-    ``c_i`` is static across ring steps and the cross-step reduction is pure addition.
-
-    The kernel source is vendored in-tree at ``vllm_omni_neuron.kernels.nkilib`` (not
-    imported from the installed nkilib wheel). It transposes Q/K to d-major internally, so
-    no tp_q/tp_k flags are needed.
-
-    Input is **token-major** ``[B, local_S, N, D]`` — the layout the qkv projection + qk-norm
-    + RoPE already produce, so nothing transposes on the way in. Output is head-major
-    ``[B, N, local_S, D]``. The kernel takes 4D directly and folds ``B*N`` into its batch
-    internally (no 3D reshape, unlike :func:`_nki_attend`).
-
-    Unlike the all-gather CP path, K and V stay LOCAL (``local_S``): the kernel drives
-    its own ring of ``collective_permute_implicit`` exchanges across the CP group and
-    merges the partial attention via online softmax. WAN self-attention is non-causal,
-    so ``softmax_scale`` is passed directly (no scale=1.0 / causal-mask constraint that
-    the core attention_cte CP mode requires).
-
-    ``replica_groups`` is a tuple-of-tuples of the GLOBAL ranks of every CP ring; each
-    SPMD rank resolves its own ring internally. ``num_workers`` is the CP degree.
-
-    Imports are lazy (matching the ``ActFnType`` pattern in ``WanFeedForward.forward``)
-    so importing this module stays free of the hardware-only nkilib dependency.
-    """
-    from vllm_omni_neuron.kernels.nkilib.experimental.attention.ring_attention_const_max_fwd import (
-        ring_attention_const_max_fwd,
-    )
-
-    return wrap_nki_kernel(ring_attention_const_max_fwd, supported_lnc=(2,))(
-        q=query,
-        k=key,
-        v=value,
-        replica_groups=replica_groups,
-        num_workers=num_workers,
-        softmax_scale=scale,
-        training=False,  # no LSE out for inference
-    )
-
-
-def sp_all_gather_seq(x: torch.Tensor, tp_group, tp_size: int) -> torch.Tensor:
-    # B==1: [1, S, H] reshapes to [S, H] (a view of contiguous input), so the sequence is already
-    # the gather (dim 0) axis — no transpose and no contiguous copy on either side.
-    if x.shape[0] == 1:
-        _, seq, hidden = x.shape
-        out = torch.empty((seq * tp_size, hidden), dtype=x.dtype, device=x.device)
-        dist.all_gather_into_tensor(out, x.reshape(seq, hidden), group=tp_group)
-        return out.reshape(1, seq * tp_size, hidden)
-    seq_first = x.transpose(0, 1).contiguous()
-    out = torch.empty(
-        (seq_first.shape[0] * tp_size, *seq_first.shape[1:]),
-        dtype=seq_first.dtype,
-        device=seq_first.device,
-    )
-    dist.all_gather_into_tensor(out, seq_first, group=tp_group)
-    return out.transpose(0, 1)
-
-
-def sp_reduce_scatter_seq(x: torch.Tensor, tp_group, tp_size: int) -> torch.Tensor:
-    # B==1: [1, S, H] reshapes to [S, H] (a view of contiguous input), so the sequence is already
-    # the scatter (dim 0) axis — no transpose, and the contiguous RS output reshapes back to a view,
-    # so neither the input nor the returned tensor needs a copy.
-    if x.shape[0] == 1:
-        _, seq, hidden = x.shape
-        out = torch.empty((seq // tp_size, hidden), dtype=x.dtype, device=x.device)
-        dist.reduce_scatter_tensor(
-            out, x.reshape(seq, hidden), op=dist.ReduceOp.SUM, group=tp_group
-        )
-        return out.reshape(1, seq // tp_size, hidden)
-    seq_first = x.transpose(0, 1).contiguous()
-    out = torch.empty(
-        (seq_first.shape[0] // tp_size, *seq_first.shape[1:]),
-        dtype=seq_first.dtype,
-        device=seq_first.device,
-    )
-    dist.reduce_scatter_tensor(out, seq_first, op=dist.ReduceOp.SUM, group=tp_group)
-    return out.transpose(0, 1)
-
-
-def sp_padded_len(real_len: int, tp_size: int) -> int:
-    return ((real_len + tp_size - 1) // tp_size) * tp_size
-
-
-def sp_exit(
-    output: torch.Tensor,
-    tp_group,
-    tp_size: int,
-    sp_enabled: bool,
-    padded_len: int | None = None,
-) -> torch.Tensor:
-    if tp_size <= 1:
-        return output
-    if not sp_enabled:
-        dist.all_reduce(output, op=dist.ReduceOp.SUM, group=tp_group)
-        return output
-    if padded_len is not None and output.shape[1] < padded_len:
-        output = F.pad(output, (0, 0, 0, padded_len - output.shape[1]))
-    return sp_reduce_scatter_seq(output, tp_group, tp_size)
-
-
-def sp_entry(
-    x: torch.Tensor,
-    tp_group,
-    tp_size: int,
-    sp_enabled: bool,
-    real_len: int | None = None,
-) -> torch.Tensor:
-    if tp_size <= 1 or not sp_enabled:
-        return x
-    gathered = sp_all_gather_seq(x, tp_group, tp_size)
-    if real_len is not None and gathered.shape[1] > real_len:
-        gathered = gathered[:, :real_len, :]
-    return gathered
-
-
-def wan_cp_self_attention(
-    query,
-    key,
-    value,
-    scale,
-    cp_size,
-    cp_group,
-    cp_replica_groups,
-):
-    """Context-parallel self-attention core, shared by the self-attention implementations.
-
-    Takes already-projected, RoPE'd, head-split q/k/v **token-major** in
-    ``[B, local_S, N, D]`` and returns the attention output **d-major** as
-    ``[B, N, D, local_S]`` — the layout the o-projection kernels consume.
-
-    Ring attention on local K/V is the only path. Where the ring kernel cannot run (CPU mode,
-    fake-tensor tracing, NKI kernels disabled) it falls back to all-gathering K/V across the
-    CP group to the full sequence and running local flash attention — a capability check, not
-    a setting.
-    """
-    if cp_size > 1 and can_run_kernel(value):
-        # The ring kernel emits seq-major; transpose to the d-major contract here.
-        ring_out = _nf_ring_attend(
-            query,
-            key,
-            value,
-            replica_groups=cp_replica_groups,
-            num_workers=cp_size,
-            scale=scale,
-        )
-        return ring_out.transpose(2, 3).contiguous()
-
-    # Only the fallback needs head-major
-    query = query.transpose(1, 2)  # [B, local_S, N, D] -> [B, N, local_S, D]
-    key = key.transpose(1, 2)
-    value = value.transpose(1, 2)
-    if cp_size > 1:
-        # Fallback: all-gather K/V across the CP group to the full sequence
-        # ([B, N, local_S, D] -> [B, N, S, D]), then local flash attention.
-        key = cp_group.all_gather(key.contiguous(), dim=2)
-        value = cp_group.all_gather(value.contiguous(), dim=2)
-    return _nki_attend(query, key, value, scale)
-
-
-# ===================================================================
 # Model classes
 # ===================================================================
+
+
+def _can_use_wan_bf16_fused_qkv(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    rotary_emb,
+    *,
+    num_heads: int,
+    head_dim: int,
+) -> bool:
+    """Capability gate for the BF16 fused QKV CTE kernel (projection + Q/K RMSNorm + RoPE).
+
+    The kernel keeps one batch's per-token Q/K sum(x**2) in SBUF, so it takes batch one; Wan2.2
+    CFGP2 presents batch one to each CFG replica.
+    """
+    if not can_run_kernel(hidden):
+        return record_kernel_choice("wan_bf16_qkv", False, device_reason(hidden))
+    if rotary_emb is None:
+        return record_kernel_choice("wan_bf16_qkv", False, "no rotary embedding")
+    if hidden.dtype != torch.bfloat16 or hidden.dim() != 3 or weight.dim() != 2 or bias.dim() != 1:
+        return record_kernel_choice("wan_bf16_qkv", False, "unexpected operand dtype or rank")
+
+    batch, sequence, hidden_size = hidden.shape
+    qkv_size = weight.shape[1]
+    eligible = (
+        batch == 1
+        and sequence > 0
+        and hidden_size == weight.shape[0]
+        and hidden_size % 128 == 0
+        and qkv_size <= 4096
+        and qkv_size == 3 * num_heads * head_dim
+        and head_dim == 128
+        and bias.shape[0] == qkv_size
+        and tuple(q_gamma.shape) == (1, num_heads * head_dim)
+        and tuple(k_gamma.shape) == (1, num_heads * head_dim)
+    )
+    if not eligible:
+        return record_kernel_choice("wan_bf16_qkv", False, "shape outside the kernel limits")
+
+    freqs_cos, freqs_sin = rotary_emb
+    if not (
+        freqs_cos.shape == freqs_sin.shape
+        and freqs_cos.shape[0] == batch
+        and freqs_cos.shape[1] == sequence
+        and freqs_cos.shape[-1] == head_dim
+    ):
+        return record_kernel_choice("wan_bf16_qkv", False, "rotary table does not match the tokens")
+    return record_kernel_choice("wan_bf16_qkv", True, "eligible")
+
+
+def _wan_bf16_fused_qkv(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    *,
+    num_heads: int,
+    head_dim: int,
+    norm_eps: float,
+    replica_groups,
+) -> torch.Tensor:
+    """Run the BF16 QKV projection, across-heads Q/K RMSNorm (TP all-reduce) and RoPE in one kernel.
+
+    ``cos_cache`` / ``sin_cache`` are the rotate-half ``[B, S, head_dim]`` tables. The kernel runs
+    at LNC 1 or LNC 2.
+    """
+    from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
+        NormType,
+        QKVOutputLayout,
+    )
+    from vllm_omni_neuron.kernels.qkv_shim import bf16_qkv_launch
+
+    return bf16_qkv_launch(
+        hidden=hidden,
+        qkv_weights=weight,
+        bias=bias,
+        d_head=head_dim,
+        num_q_heads=num_heads,
+        num_kv_heads=num_heads,
+        output_layout=QKVOutputLayout.BSD,
+        fused_rope=True,
+        cos_cache=cos_cache,
+        sin_cache=sin_cache,
+        qk_norm_pre_rope_q_norm=NormType.RMS_NORM_ACROSS_HEADS,
+        qk_norm_pre_rope_k_norm=NormType.RMS_NORM_ACROSS_HEADS,
+        qk_norm_pre_rope_eps=norm_eps,
+        qk_norm_pre_rope_q_gamma=q_gamma,
+        qk_norm_pre_rope_k_gamma=k_gamma,
+        replica_groups=replica_groups,
+    )
+
+
+def _install_qk_norm_gamma_loader(
+    module: nn.Module, *, deinterleave: bool, num_shards: int | None = None
+) -> None:
+    """Reshape ``norm_q``/``norm_k`` gamma to the kernel's ``[1, dim]`` row and load it that way.
+
+    The fused kernel takes the qk-norm gamma as a ``[1, dim]`` row: de-interleaved per head on the
+    fused rotate-half RoPE path (``deinterleave=True``, self-attention), plain row-reshaped
+    otherwise (``deinterleave=False``, cross-attention has no RoPE). Both transforms are constant in
+    the loaded weight, so do them once at checkpoint load via a weight loader (replacing
+    ``DistributedRMSNorm``'s plain sharding loader) rather than every forward.
+
+    ``num_shards`` matches the projection sharding: ``module.tp_size`` (default) shards the gamma
+    across the TP head split; ``1`` loads the full-width gamma on every rank (replicated
+    cross-attention, whose across-heads RMS norm is computed locally over all heads).
+    """
+    shards = module.tp_size if num_shards is None else num_shards
+    for norm in (module.norm_q, module.norm_k):
+        hidden_size = norm.weight.shape[0]
+        norm.weight = nn.Parameter(torch.ones(1, hidden_size), requires_grad=False)
+        set_weight_loader(
+            norm.weight,
+            qk_norm_gamma_loader(hidden_size, shards, module.head_dim, deinterleave),
+        )
 
 
 class DistributedRMSNorm(nn.Module):
@@ -871,119 +371,16 @@ class DistributedRMSNorm(nn.Module):
         return ((x_float / rms) * self.weight.float()).to(input_dtype)
 
 
-class WanFeedForward(nn.Module):
-    """TP-enabled FeedForward with raw nn.Parameter (LLaMA pattern).
-
-    Uses the NKI MLP kernel (skip_gate=True, GELU_Tanh_Approx) for
-    up_proj -> GELU(tanh) -> down_proj, then all_reduce.
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        inner_dim: int,
-        dim_out: int | None = None,
-        bias: bool = True,
-        tp_sequence_parallel: bool = False,
-    ):
-        super().__init__()
-        dim_out = dim_out or dim
-        tp_size = get_tensor_model_parallel_world_size()
-        self.tp_size = tp_size
-        self.tp_group = get_tp_group().device_group
-        self.sp_enabled = tp_sequence_parallel
-        self.sp_real_len: int | None = None
-        self.sp_padded_len: int | None = None
-        inner_per_rank = inner_dim // tp_size
-
-        # Up projection: [dim, inner_per_rank] (transposed layout)
-        self.up_proj_weight = nn.Parameter(torch.empty(dim, inner_per_rank))
-        set_weight_loader(self.up_proj_weight, _col_weight_loader(inner_per_rank, tp_size))
-        if bias:
-            self.up_proj_bias = nn.Parameter(torch.empty(inner_per_rank))
-            set_weight_loader(self.up_proj_bias, _col_bias_loader(inner_per_rank, tp_size))
-        else:
-            self.up_proj_bias = None
-
-        # Down projection: [inner_per_rank, dim_out] (transposed layout)
-        self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim_out))
-        set_weight_loader(self.down_proj_weight, _row_weight_loader(inner_per_rank, tp_size))
-        if bias:
-            self.down_proj_bias = nn.Parameter(torch.empty(dim_out))
-            if tp_size > 1:
-                set_weight_loader(self.down_proj_bias, _row_bias_loader(tp_size, dim_out))
-        else:
-            self.down_proj_bias = None
-
-    def _use_padded_sp_path(self) -> bool:
-        """Whether SP already provides the even sequence length required by the MLP."""
-        return (
-            self.sp_enabled
-            and self.tp_size > 1
-            and self.sp_padded_len is not None
-            and self.sp_padded_len % 2 == 0
-        )
-
-    def _sp_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Run the token-wise FFN without slicing and restoring SP padding."""
-        gathered = sp_all_gather_seq(hidden_states, self.tp_group, self.tp_size)
-        output = _wan_mlp(
-            gathered,
-            self.up_proj_weight,
-            self.down_proj_weight,
-            self.up_proj_bias.unsqueeze(0),
-            self.down_proj_bias.unsqueeze(0),
-        )
-        return sp_reduce_scatter_seq(output, self.tp_group, self.tp_size)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Unlike attention, the FFN is token-wise, so the padded row cannot affect live rows.
-        if self._use_padded_sp_path():
-            return self._sp_forward(hidden_states)
-
-        hidden_states = sp_entry(
-            hidden_states, self.tp_group, self.tp_size, self.sp_enabled, self.sp_real_len
-        )
-        input_shape = hidden_states.shape
-
-        hidden_2d = hidden_states.reshape(-1, input_shape[-1])
-        original_tokens = hidden_2d.shape[0]
-
-        # Preserve the existing workaround for the grid=(2,) path.
-        pad_tokens = original_tokens % 2
-        if pad_tokens:
-            hidden_2d = F.pad(hidden_2d, (0, 0, 0, 1))
-
-        # NKI-Lib MLP expects [B, S, H].
-        # Use B=1 and S=total token count.
-        hidden_3d = hidden_2d.unsqueeze(0).contiguous()
-
-        output_3d = _wan_mlp(
-            hidden_3d,
-            self.up_proj_weight,
-            self.down_proj_weight,
-            self.up_proj_bias.unsqueeze(0),
-            self.down_proj_bias.unsqueeze(0),
-        )
-
-        # [1, T, H_out] -> [T, H_out]
-        output = output_3d.squeeze(0)
-
-        if pad_tokens:
-            output = output[:original_tokens]
-
-        output = output.reshape(*input_shape[:-1], output.shape[-1])
-        return sp_exit(output, self.tp_group, self.tp_size, self.sp_enabled, self.sp_padded_len)
-
-
 class WanSelfAttention(nn.Module):
     """Self-attention with fused QKV projection (LLaMA pattern).
 
-    Uses NF.qkv_proj for QKV and direct NKI-Lib kernels for attention and
-    output projection.
+    ``project_qkv`` runs the QKV projection (NF.qkv_proj when the per-rank QKV width fits its SBUF
+    budget, torch.matmul otherwise), the Q/K DistributedRMSNorm and Wan RoPE;
+    :class:`WanSelfAttentionBF16Fused` replaces it with one fused kernel. Attention and the output
+    projection use direct NKI-Lib kernels.
 
     CP self-attention always runs the ring-attention NKI kernel (see
-    :func:`wan_cp_self_attention`); there is no knob to select a different path.
+    :func:`cp_self_attention`); there is no knob to select a different path.
     """
 
     _uses_native_qkv_projection = False
@@ -1058,7 +455,7 @@ class WanSelfAttention(nn.Module):
         self.qkv_proj_bias = nn.Parameter(torch.empty(qkv_size))
         set_weight_loader(
             self.qkv_proj_bias,
-            _fused_qkv_bias_loader(q_size=q_size, kv_size=kv_size),
+            fused_qkv_bias_loader(q_size=q_size, kv_size=kv_size),
         )
 
         self.norm_q = DistributedRMSNorm(tp_inner_dim, eps=eps)
@@ -1066,18 +463,16 @@ class WanSelfAttention(nn.Module):
 
         # Output projection: [tp_inner_dim, dim]
         self.o_proj_weight = nn.Parameter(torch.empty(tp_inner_dim, dim))
-        set_weight_loader(self.o_proj_weight, _row_weight_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.o_proj_weight, row_weight_loader(tp_inner_dim, tp_size))
         self.o_proj_bias = nn.Parameter(torch.empty(dim))
         if tp_size > 1:
-            set_weight_loader(self.o_proj_bias, _row_bias_loader(tp_size, dim))
+            set_weight_loader(self.o_proj_bias, row_bias_loader(tp_size, dim))
 
         self.scale = 1.0 / (head_dim**0.5)
-        self._can_run_kernel = _resolve_can_run_kernel()
+        self._can_run_kernel = resolve_can_run_kernel()
 
-    def forward(self, hidden_states: torch.Tensor, rotary_emb=None) -> torch.Tensor:
-        hidden_states = sp_entry(
-            hidden_states, self.tp_group, self.tp_size, self.sp_enabled, self.sp_real_len
-        )
+    def project_qkv(self, hidden_states: torch.Tensor, rotary_emb=None):
+        """Project Q/K/V and apply the Q/K norm and Wan RoPE; returns token-major [B, S, N, D]."""
         if self._use_nf_qkv_proj:
             qkv = NF.qkv_proj(
                 hidden_states,
@@ -1096,11 +491,18 @@ class WanSelfAttention(nn.Module):
             freqs_cos, freqs_sin = rotary_emb
             query = apply_rotary_emb_wan(query, freqs_cos, freqs_sin)
             key = apply_rotary_emb_wan(key, freqs_cos, freqs_sin)
+        return query, key, value
+
+    def forward(self, hidden_states: torch.Tensor, rotary_emb=None) -> torch.Tensor:
+        hidden_states = sp_entry(
+            hidden_states, self.tp_group, self.tp_size, self.sp_enabled, self.sp_real_len
+        )
+        query, key, value = self.project_qkv(hidden_states, rotary_emb)
 
         # q/k/v are already token-major [B, S, N, D] out of the projection + norm + unflatten
-        # + RoPE, which is exactly what wan_cp_self_attention's ring path wants — no transpose.
-        # Shared CP attention core (ring / all-gather + flash). See wan_cp_self_attention.
-        hidden_states = wan_cp_self_attention(
+        # + RoPE, which is exactly what cp_self_attention's ring path wants — no transpose.
+        # Shared CP attention core (ring / all-gather + flash). See cp_self_attention.
+        hidden_states = cp_self_attention(
             query,
             key,
             value,
@@ -1110,7 +512,7 @@ class WanSelfAttention(nn.Module):
             self.cp_replica_groups,
         )
 
-        # wan_cp_self_attention returns d-major [B, N, D, S] — already the o-proj layout.
+        # cp_self_attention returns d-major [B, N, D, S] — already the o-proj layout.
         # Pad the seq dim to sp_padded_len here, on the narrow [B,N,D,S] attention, so the o-proj
         # emits sp_padded_len rows and the wider [B, S, H] sp_exit F.pad self-skips (its
         # ``output.shape[1] < padded_len`` guard is then false). The tail rows are query-only
@@ -1119,12 +521,106 @@ class WanSelfAttention(nn.Module):
             seq_pad = self.sp_padded_len - hidden_states.shape[-1]
             if seq_pad > 0:
                 hidden_states = F.pad(hidden_states, (0, seq_pad))
-        output = _wan_o_proj(
+        output = o_proj(
             hidden_states,
             self.o_proj_weight,
             self.o_proj_bias.unsqueeze(0),
         )
         return sp_exit(output, self.tp_group, self.tp_size, self.sp_enabled, self.sp_padded_len)
+
+
+class WanSelfAttentionBF16Fused(WanSelfAttention):
+    """BF16 self-attention with the QKV projection, Q/K RMSNorm and RoPE in one kernel.
+
+    The QKV CTE kernel applies Wan's across-heads Q/K RMSNorm (with its TP all-reduce) and a
+    rotate-half RoPE in the same call as the projection, like the Trn3 ROW_MX leaf. The Q/K
+    weight and bias columns and the norm gammas are de-interleaved per head at load time so that
+    rotate-half reproduces Wan's interleaved RoPE (Q and K get the same permutation, so Q.K^T is
+    unchanged). When the capability gate rejects a runtime shape, the torch fallback keeps that
+    de-interleaved convention.
+    """
+
+    _uses_native_qkv_projection = True
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        head_dim: int,
+        eps: float = 1e-5,
+        tp_sequence_parallel: bool = False,
+    ):
+        super().__init__(
+            dim=dim,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            eps=eps,
+            tp_sequence_parallel=tp_sequence_parallel,
+        )
+        from vllm_omni_neuron.diffusion.distributed.parallel_state import get_tp_replica_groups
+
+        local_width = self.num_heads * self.head_dim
+        set_weight_loader(
+            self.qkv_proj_weight,
+            deinterleaved_fused_qkv_weight_loader(
+                local_width, local_width, self.tp_size, self.head_dim
+            ),
+        )
+        set_weight_loader(
+            self.qkv_proj_bias,
+            deinterleaved_fused_qkv_bias_loader(local_width, local_width, head_dim=self.head_dim),
+        )
+        # The kernel takes each gamma as a [1, local_width] row, de-interleaved like Q/K.
+        _install_qk_norm_gamma_loader(self, deinterleave=True)
+        # TP replica groups for the kernel's in-kernel across-heads-norm all-reduce.
+        self.qkv_tp_replica_groups = (
+            get_tp_replica_groups(self.tp_size, self.cp_size) if self.tp_size > 1 else None
+        )
+
+    def project_qkv(self, hidden_states: torch.Tensor, rotary_emb=None):
+        use_kernel = _can_use_wan_bf16_fused_qkv(
+            hidden_states,
+            self.qkv_proj_weight,
+            self.qkv_proj_bias,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            rotary_emb,
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
+        )
+        cos_cache = sin_cache = None
+        if rotary_emb is not None:
+            cos_cache, sin_cache = rope_rotate_half_caches(rotary_emb, self.head_dim)
+
+        if use_kernel:
+            batch, sequence = hidden_states.shape[0], hidden_states.shape[1]
+            qkv = _wan_bf16_fused_qkv(
+                hidden_states,
+                self.qkv_proj_weight,
+                self.qkv_proj_bias.unsqueeze(0),
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos_cache.reshape(batch, sequence, self.head_dim).contiguous(),
+                sin_cache.reshape(batch, sequence, self.head_dim).contiguous(),
+                num_heads=self.num_heads,
+                head_dim=self.head_dim,
+                norm_eps=self.norm_q.eps,
+                replica_groups=self.qkv_tp_replica_groups,
+            )
+            q, k, v = torch.tensor_split(qkv, self.qkv_split, dim=-1)
+            query = q.unflatten(2, (self.num_heads, self.head_dim))
+            key = k.unflatten(2, (self.num_heads, self.head_dim))
+        else:
+            qkv = torch.matmul(hidden_states, self.qkv_proj_weight) + self.qkv_proj_bias
+            q, k, v = torch.tensor_split(qkv, self.qkv_split, dim=-1)
+            query = self.norm_q(q).unflatten(2, (self.num_heads, self.head_dim))
+            key = self.norm_k(k).unflatten(2, (self.num_heads, self.head_dim))
+            if rotary_emb is not None:
+                query = apply_rotate_half_rope(query, cos_cache, sin_cache)
+                key = apply_rotate_half_rope(key, cos_cache, sin_cache)
+
+        value = v.unflatten(2, (self.num_heads, self.head_dim))
+        return query, key, value
 
 
 class WanCrossAttention(nn.Module):
@@ -1157,19 +653,19 @@ class WanCrossAttention(nn.Module):
 
         # Q/K/V projections (separate — Q from hidden, K/V from encoder)
         self.q_proj_weight = nn.Parameter(torch.empty(dim, tp_inner_dim))
-        set_weight_loader(self.q_proj_weight, _col_weight_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.q_proj_weight, col_weight_loader(tp_inner_dim, tp_size))
         self.q_proj_bias = nn.Parameter(torch.empty(tp_inner_dim))
-        set_weight_loader(self.q_proj_bias, _col_bias_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.q_proj_bias, col_bias_loader(tp_inner_dim, tp_size))
 
         self.k_proj_weight = nn.Parameter(torch.empty(dim, tp_inner_dim))
-        set_weight_loader(self.k_proj_weight, _col_weight_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.k_proj_weight, col_weight_loader(tp_inner_dim, tp_size))
         self.k_proj_bias = nn.Parameter(torch.empty(tp_inner_dim))
-        set_weight_loader(self.k_proj_bias, _col_bias_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.k_proj_bias, col_bias_loader(tp_inner_dim, tp_size))
 
         self.v_proj_weight = nn.Parameter(torch.empty(dim, tp_inner_dim))
-        set_weight_loader(self.v_proj_weight, _col_weight_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.v_proj_weight, col_weight_loader(tp_inner_dim, tp_size))
         self.v_proj_bias = nn.Parameter(torch.empty(tp_inner_dim))
-        set_weight_loader(self.v_proj_bias, _col_bias_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.v_proj_bias, col_bias_loader(tp_inner_dim, tp_size))
 
         self.norm_q = DistributedRMSNorm(tp_inner_dim, eps=eps)
         self.norm_k = DistributedRMSNorm(tp_inner_dim, eps=eps)
@@ -1178,26 +674,26 @@ class WanCrossAttention(nn.Module):
         self.added_kv_proj_dim = added_kv_proj_dim
         if added_kv_proj_dim is not None:
             self.add_k_proj_weight = nn.Parameter(torch.empty(added_kv_proj_dim, tp_inner_dim))
-            set_weight_loader(self.add_k_proj_weight, _col_weight_loader(tp_inner_dim, tp_size))
+            set_weight_loader(self.add_k_proj_weight, col_weight_loader(tp_inner_dim, tp_size))
             self.add_k_proj_bias = nn.Parameter(torch.empty(tp_inner_dim))
-            set_weight_loader(self.add_k_proj_bias, _col_bias_loader(tp_inner_dim, tp_size))
+            set_weight_loader(self.add_k_proj_bias, col_bias_loader(tp_inner_dim, tp_size))
 
             self.add_v_proj_weight = nn.Parameter(torch.empty(added_kv_proj_dim, tp_inner_dim))
-            set_weight_loader(self.add_v_proj_weight, _col_weight_loader(tp_inner_dim, tp_size))
+            set_weight_loader(self.add_v_proj_weight, col_weight_loader(tp_inner_dim, tp_size))
             self.add_v_proj_bias = nn.Parameter(torch.empty(tp_inner_dim))
-            set_weight_loader(self.add_v_proj_bias, _col_bias_loader(tp_inner_dim, tp_size))
+            set_weight_loader(self.add_v_proj_bias, col_bias_loader(tp_inner_dim, tp_size))
 
             self.norm_added_k = DistributedRMSNorm(tp_inner_dim, eps=eps)
 
         # Output projection
         self.o_proj_weight = nn.Parameter(torch.empty(tp_inner_dim, dim))
-        set_weight_loader(self.o_proj_weight, _row_weight_loader(tp_inner_dim, tp_size))
+        set_weight_loader(self.o_proj_weight, row_weight_loader(tp_inner_dim, tp_size))
         self.o_proj_bias = nn.Parameter(torch.empty(dim))
         if tp_size > 1:
-            set_weight_loader(self.o_proj_bias, _row_bias_loader(tp_size, dim))
+            set_weight_loader(self.o_proj_bias, row_bias_loader(tp_size, dim))
 
         self.scale = 1.0 / (head_dim**0.5)
-        self._can_run_kernel = _resolve_can_run_kernel()
+        self._can_run_kernel = resolve_can_run_kernel()
 
     def _use_padded_sp_path(self) -> bool:
         """Whether cross-attention can stay on the SP-padded sequence, skipping the slice/pad.
@@ -1257,14 +753,14 @@ class WanCrossAttention(nn.Module):
         self, query: torch.Tensor, kv_cache: tuple[torch.Tensor, ...]
     ) -> torch.Tensor:
         key, value = kv_cache[:2]
-        hidden_states = _nki_attend(query, key, value, self.scale)
+        hidden_states = nki_attend(query, key, value, self.scale)
         if len(kv_cache) == 4:
             key_img, value_img = kv_cache[2:]
-            hidden_states = hidden_states + _nki_attend(query, key_img, value_img, self.scale)
+            hidden_states = hidden_states + nki_attend(query, key_img, value_img, self.scale)
         return hidden_states
 
     def _project_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        output = _wan_o_proj(
+        output = o_proj(
             hidden_states,
             self.o_proj_weight,
             self.o_proj_bias.unsqueeze(0),
@@ -1336,9 +832,9 @@ class WanTransformerBlock(nn.Module):
         super().__init__()
         quantization_mode = (quantization or "bf16").lower()
         if quantization_mode == "bf16":
-            self_attention_cls = WanSelfAttention
+            self_attention_cls = WanSelfAttentionBF16Fused
             cross_attention_cls = WanCrossAttention
-            feed_forward_cls = WanFeedForward
+            feed_forward_cls = TPFeedForward
         elif quantization_mode == "fp8_row_mx":
             # Keep the dependency one-way: the FP8 leaves subclass the BF16 leaves,
             # so importing them is deferred until this module is fully initialized.
@@ -1355,7 +851,7 @@ class WanTransformerBlock(nn.Module):
                 WanCrossAttention if "attn2" in modules_to_not_convert else WanCrossAttentionFP8
             )
             feed_forward_cls = (
-                WanFeedForward if "ffn" in modules_to_not_convert else WanFeedForwardFP8
+                TPFeedForward if "ffn" in modules_to_not_convert else WanFeedForwardFP8
             )
         else:
             raise ValueError(f"unsupported Wan quantization mode: {quantization_mode}")
@@ -1388,13 +884,18 @@ class WanTransformerBlock(nn.Module):
         )
         self.norm3 = FP32LayerNorm(dim, eps, elementwise_affine=False)
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
+        # Resolve the leaf quant modes once. Reading type(leaf) in forward makes Dynamo
+        # guard on the class (CLASS_MATCH), which precompile cannot serialize.
+        self._attn1_quant = self._leaf_quant(self.attn1)
+        self._attn2_quant = self._leaf_quant(self.attn2)
+        self._ffn_quant = self._leaf_quant(self.ffn)
         if get_tensor_model_parallel_rank() == 0:
             logger.info(
                 "Fused AdaLN kernel configured (mode=%s): attn1 quant=%s, attn2 quant=%s, ffn quant=%s",
                 quantization_mode,
-                self._leaf_quant(self.attn1),
-                self._leaf_quant(self.attn2),
-                self._leaf_quant(self.ffn),
+                self._attn1_quant,
+                self._attn2_quant,
+                self._ffn_quant,
             )
         # Offset of this block's K/V inside the flat per-graph cache. Assigned by
         # WanTransformer3DModel.__init__, which owns the layout.
@@ -1451,7 +952,7 @@ class WanTransformerBlock(nn.Module):
             shift_msa,
             eps=self.norm1.eps,
             norm_type="layer_norm",
-            quant=self._leaf_quant(self.attn1),
+            quant=self._attn1_quant,
         )
         attn1_out = self.attn1(norm_h, rotary_emb)
 
@@ -1473,7 +974,7 @@ class WanTransformerBlock(nn.Module):
             norm2_b,
             eps=norm2_eps,
             norm_type=norm2_type,
-            quant=self._leaf_quant(self.attn2),
+            quant=self._attn2_quant,
             residual=hidden_states,
             gate=gate_msa,
         )
@@ -1491,7 +992,7 @@ class WanTransformerBlock(nn.Module):
             c_shift_msa,
             eps=self.norm3.eps,
             norm_type="layer_norm",
-            quant=self._leaf_quant(self.ffn),
+            quant=self._ffn_quant,
             residual=hidden_states,
             gate=None,
         )
@@ -1586,13 +1087,11 @@ class WanTransformer3DModel(nn.Module):
         # >>> CP: Context parallelism via vllm-omni CP group <<<
         cp_group = get_cp_group()
         self.cp_size = cp_group.world_size
-        self.cp_rank = cp_group.rank_in_group
         self.cp_group = cp_group if self.cp_size > 1 else None
 
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.tp_rank = get_tensor_model_parallel_rank()
         self.sp_enabled = bool(tp_sequence_parallel) and self.tp_size > 1
-        self.tp_group = get_tp_group().device_group if self.sp_enabled else None
+        self.tp_group = get_tp_group() if self.sp_enabled else None
 
         # Make the TP/CP groups resolvable to their full replica-group partitions
         # so the torch-native Neuron backend can legalize collectives for SPMD
@@ -1690,6 +1189,30 @@ class WanTransformer3DModel(nn.Module):
             kv_cache.extend(block.attn2.project_kv(encoder_context))
         return tuple(kv_cache)
 
+    def _patch_embed_local_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Patch-embed only this CP rank's tokens: [B, C, F, H, W] -> [B, S / cp_size, inner_dim].
+
+        The patch embedding is a Conv3d whose stride equals its kernel, so it is a linear map applied
+        to each non-overlapping patch. shard_select takes its offset from a runtime rank tensor (so all
+        ranks share one graph), which the compiler cannot fold into the producer: selecting after the
+        embedding materializes the full-sequence [B, S, inner_dim] tensor and gathers from it (1.7 GB
+        per core at 1080p, enough to overflow trn2 HBM). Selecting the patches first, at
+        C * p_t * p_h * p_w values per token, keeps that tensor out of the graph.
+        """
+        p_t, p_h, p_w = self.config.patch_size
+        batch_size, num_channels, num_frames, height, width = hidden_states.shape
+        patches = hidden_states.reshape(
+            batch_size, num_channels, num_frames // p_t, p_t, height // p_h, p_h, width // p_w, p_w
+        )
+        # Token order matches patch_embedding(x).flatten(2): (frame, row, column); the per-token
+        # feature order matches the Conv3d weight: (channel, p_t, p_h, p_w).
+        patches = patches.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(
+            batch_size, -1, num_channels * p_t * p_h * p_w
+        )
+        patches = shard_select(patches, 1, self.cp_group)
+        weight = self.patch_embedding.weight.reshape(self.patch_embedding.out_channels, -1)
+        return F.linear(patches, weight, self.patch_embedding.bias)
+
     def forward_and_cache_cross_attention_kv(
         self,
         hidden_states: torch.Tensor,
@@ -1750,7 +1273,17 @@ class WanTransformer3DModel(nn.Module):
         post_patch_height = height // p_h
         post_patch_width = width // p_w
         rotary_emb = self.rope(hidden_states)
-        hidden_states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
+        if self.cp_size > 1:
+            S = post_patch_num_frames * post_patch_height * post_patch_width
+            if S % self.cp_size != 0:
+                raise ValueError(
+                    f"Sequence length {S} is not divisible by cp_size {self.cp_size}. "
+                    f"Choose a resolution/frame count that yields a divisible patch sequence length."
+                )
+            # >>> CP: each rank embeds only its own share of the sequence <<<
+            hidden_states = self._patch_embed_local_tokens(hidden_states)
+        else:
+            hidden_states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
 
         temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = (
             self.condition_embedder(
@@ -1766,22 +1299,13 @@ class WanTransformer3DModel(nn.Module):
             encoder_hidden_states, encoder_hidden_states_image
         )
 
-        # >>> CP: Split sequence across CP ranks before transformer blocks <<<
+        # >>> CP: hidden_states already holds this rank's tokens; shard rotary_emb to match <<<
         if self.cp_size > 1:
-            S = hidden_states.shape[1]
-            if S % self.cp_size != 0:
-                raise ValueError(
-                    f"Sequence length {S} is not divisible by cp_size {self.cp_size}. "
-                    f"Choose a resolution/frame count that yields a divisible patch sequence length."
-                )
-            local_S = S // self.cp_size
-            start = self.cp_rank * local_S
-            hidden_states = hidden_states[:, start : start + local_S, :]
-            # Slice rotary_emb to match local token positions
+            # Shard rotary_emb to match local token positions
             # rotary_emb: (freqs_cos, freqs_sin) each [1, S, 1, D]
             freqs_cos, freqs_sin = rotary_emb
-            freqs_cos = freqs_cos[:, start : start + local_S, :, :]
-            freqs_sin = freqs_sin[:, start : start + local_S, :, :]
+            freqs_cos = _shard_rope_freqs(freqs_cos, 0, self.cp_group)
+            freqs_sin = _shard_rope_freqs(freqs_sin, 1, self.cp_group)
             rotary_emb = (freqs_cos, freqs_sin)
 
         if self.sp_enabled:
@@ -1791,9 +1315,7 @@ class WanTransformer3DModel(nn.Module):
                 block.set_sp_lengths(S_cp, S_cp_padded)
             if S_cp_padded > S_cp:
                 hidden_states = F.pad(hidden_states, (0, 0, 0, S_cp_padded - S_cp))
-            local_S = S_cp_padded // self.tp_size
-            sp_start = self.tp_rank * local_S
-            hidden_states = hidden_states[:, sp_start : sp_start + local_S, :]
+            hidden_states = shard_select(hidden_states, 1, self.tp_group)
 
         # The cache-generating first-step graph enters with no K/V and returns the
         # projections it creates. The steady-state graph enters with that cache and
@@ -1820,7 +1342,9 @@ class WanTransformer3DModel(nn.Module):
             )
 
         if self.sp_enabled:
-            hidden_states = sp_all_gather_seq(hidden_states, self.tp_group, self.tp_size)
+            hidden_states = sp_all_gather_seq(
+                hidden_states, self.tp_group.device_group, self.tp_size
+            )
             hidden_states = hidden_states[:, :S_cp, :]
 
         # Output norm with scale/shift from temb
@@ -1923,7 +1447,10 @@ class WanTransformer3DModel(nn.Module):
         if timestep.shape[0] == 1 and batch_size > 1:
             timestep = timestep.repeat(batch_size)
         rotary_emb = self.rope(hidden_states)
-        hidden_states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
+        if self.cp_size > 1:
+            hidden_states = self._patch_embed_local_tokens(hidden_states)
+        else:
+            hidden_states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
         temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = (
             self.condition_embedder(
                 timestep,
@@ -1938,14 +1465,10 @@ class WanTransformer3DModel(nn.Module):
         )
 
         if self.cp_size > 1:
-            sequence_length = hidden_states.shape[1]
-            local_sequence_length = sequence_length // self.cp_size
-            start = self.cp_rank * local_sequence_length
-            hidden_states = hidden_states[:, start : start + local_sequence_length, :]
             freqs_cos, freqs_sin = rotary_emb
             rotary_emb = (
-                freqs_cos[:, start : start + local_sequence_length, :, :],
-                freqs_sin[:, start : start + local_sequence_length, :, :],
+                _shard_rope_freqs(freqs_cos, 0, self.cp_group),
+                _shard_rope_freqs(freqs_sin, 1, self.cp_group),
             )
 
         sequence_length = hidden_states.shape[1]
@@ -1958,9 +1481,7 @@ class WanTransformer3DModel(nn.Module):
                     hidden_states,
                     (0, 0, 0, padded_length - sequence_length),
                 )
-            local_sequence_length = padded_length // self.tp_size
-            start = self.tp_rank * local_sequence_length
-            hidden_states = hidden_states[:, start : start + local_sequence_length, :]
+            hidden_states = shard_select(hidden_states, 1, self.tp_group)
 
         if cross_attention_kv_cache is None:
             cross_attention_kv_cache = self.project_cross_attention_kv(encoder_context)
@@ -2058,7 +1579,7 @@ class WanTransformer3DModel(nn.Module):
             ) // self.cp_size
             hidden_states = sp_all_gather_seq(
                 hidden_states,
-                self.tp_group,
+                self.tp_group.device_group,
                 self.tp_size,
             )
             hidden_states = hidden_states[:, :sequence_length, :]
@@ -2099,7 +1620,7 @@ class WanTransformer3DModel(nn.Module):
             ]
         )
         if self.sp_enabled:
-            dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=self.tp_group)
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=self.tp_group.device_group)
         if self.cp_size > 1:
             dist.all_reduce(
                 totals,
@@ -2322,7 +1843,7 @@ class WanTransformer3DModel(nn.Module):
         for name, param in self.named_parameters():
             set_weight_loader(
                 param,
-                _cast_weight_loader(get_weight_loader(param), param.dtype, name, logged_casts),
+                cast_weight_loader(get_weight_loader(param), param.dtype, name, logged_casts),
             )
 
         load_result = checkpoint.load_sharded_pipelined(

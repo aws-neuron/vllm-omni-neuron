@@ -1,0 +1,17 @@
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: MiniMaxH3ModularPipeline
+      dtype: bfloat16
+      vae_use_tiling: true
+      parallel_config:
+        tensor_parallel_size: 8
+        ring_degree: 8
+        cfg_parallel_size: 1
+        vae_patch_parallel_size: 64
+      model_config:
+        adaln_cache: true
+        tp_sequence_parallel: true

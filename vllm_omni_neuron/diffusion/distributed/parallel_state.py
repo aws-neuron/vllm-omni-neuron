@@ -5,6 +5,7 @@ Provides replica-group registration utilities that any torch-native model
 using TP/CP collectives on non-mesh process groups needs for SPMD compilation.
 """
 
+import functools
 import logging
 
 from vllm.distributed.parallel_state import get_tp_group
@@ -14,12 +15,14 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_world_size,
+    initialize_model_parallel,
 )
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_sp_group as get_cp_group,
 )
 
 from vllm_omni_neuron.lite_compat import (
+    TRN3_PLATFORM_TARGETS,
     get_platform_target,
     register_process_group_replica_groups,
 )
@@ -68,8 +71,9 @@ def _cfg_replica_groups(tp_size: int, cp_size: int, cfg_size: int) -> list[list[
 # Physical-mesh-aware group construction (the tp_contiguous mapping)
 # ---------------------------------------------------------------------------
 #
-# trn2.48xlarge is 16 chips in a 4x4 2D torus (both axes wrap), 4 logical cores per
-# chip at NEURON_LOGICAL_NC_CONFIG=2, so rank r is on chip r // 4. A collective is
+# trn2.48xlarge is 16 chips in a 4x4 2D torus (both axes wrap), 8 physical cores per chip, so
+# 8 // LNC logical cores per chip: rank r is on chip r // 4 at NEURON_LOGICAL_NC_CONFIG=2 and on
+# chip r // 8 at LNC 1. A collective is
 # routable only if its member chips form a torus ring (an adjacent pair incl. the wrap,
 # a full row/column, or a rectangular block of them) and every chip contributes the same
 # core offsets. The arithmetic _*_replica_groups helpers above are mesh-blind and yield
@@ -87,7 +91,19 @@ def _cfg_replica_groups(tp_size: int, cp_size: int, cfg_size: int) -> list[list[
 # fabric uses Omni's default arithmetic TP/CP/CFG groups; those groups are still
 # registered below as compiler replica-group metadata.
 _PHYSICAL_MESH_PLATFORMS = frozenset({"trn2"})
-_ARITHMETIC_GROUP_PLATFORMS = frozenset({"trn3"})
+_ARITHMETIC_GROUP_PLATFORMS = TRN3_PLATFORM_TARGETS
+
+
+@functools.cache
+def _log_lnc1_cfg_fallback(tp_size: int, cp_size: int, cfg_size: int) -> None:
+    """Log once per layout that a layout-B CFG world at LNC 1 keeps the arithmetic groups."""
+    logger.info(
+        "Physical-mesh layout B with CFG > 1 (tp=%d cp=%d cfg=%d) is not mapped at LNC 1; "
+        "using arithmetic groups.",
+        tp_size,
+        cp_size,
+        cfg_size,
+    )
 
 
 def _supports_physical_mesh(tp_size: int, cp_size: int, cfg_size: int) -> bool:
@@ -113,6 +129,15 @@ def _supports_physical_mesh(tp_size: int, cp_size: int, cfg_size: int) -> bool:
     layout_a = cp_size == 8 and tp_size * cfg_size == 8
     layout_b = tp_size == 8 and cp_size > 1
     if not (layout_a or layout_b):
+        return False
+
+    from vllm_omni_neuron import envs as omni_envs
+
+    if (omni_envs.NEURON_LOGICAL_NC_CONFIG or 2) == 1 and not layout_a and cfg_size > 1:
+        # Layout B's column factoring assumes LNC 2, where a mesh column walks chips in
+        # torus-adjacent pairs. At LNC 1 a column is chips 0-7 in order and its stride-cfg CP
+        # groups would skip chips (off-ring), so those worlds keep the arithmetic groups.
+        _log_lnc1_cfg_fallback(tp_size, cp_size, cfg_size)
         return False
 
     try:
@@ -237,6 +262,30 @@ def _factor_line(
     return blocks, strides
 
 
+def _mesh_lines(lnc: int) -> tuple[list[list[int]], list[list[int]]]:
+    """The 8x8 mesh of the first 64 logical ranks at LNC ``lnc``: ``(rows, cols)``.
+
+    A mesh row is 8 ranks on torus-adjacent chips and a column takes the same core offset of
+    every row. ``cores_per_chip = 8 // lnc``:
+
+    - LNC 2 (4 per chip): a row is a torus-adjacent chip pair (chips 0 and 3 via the wrap,
+      then 1 and 2, of each torus row); this is vllm-neuron's ``_build_2d_mesh`` 8x8 table.
+    - LNC 1 (8 per chip): a row is one chip, chips 0-7 in order (torus rows 0 and 1), so a row
+      is an arithmetic block of 8 and a column is stride 8: the arithmetic TP8 / CP groups.
+      Wan's TP4 x CP8 x CFG2 (layout A) maps to routable groups here (TP4 on cores 0-3 / 4-7,
+      CP stride 8) but is unvalidated on device until a Wan LNC 1 config exists.
+    """
+    if lnc == 2:
+        from vllm_neuron.parallel.neuron_parallel_state import _build_2d_mesh
+
+        return _build_2d_mesh(list(range(64)), row_size=8, num_rows=8)
+    cores_per_chip = 8 // lnc
+    if cores_per_chip != 8:
+        raise ValueError(f"no Trn2 mesh for NEURON_LOGICAL_NC_CONFIG={lnc}")
+    rows = [list(range(chip * 8, chip * 8 + 8)) for chip in range(8)]
+    return rows, [[row[c] for row in rows] for c in range(8)]
+
+
 def _tp_contiguous_mesh_groups(
     tp_size: int, cp_size: int, cfg_size: int
 ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
@@ -250,15 +299,14 @@ def _tp_contiguous_mesh_groups(
       - Layout B (``tp==8``): TP = rows; column axis factors into CFG-adjacent blocks
         and CP stride-``cfg`` groups (the opposite assignment).
 
-    Derives the physical rank lines from ``_build_2d_mesh``. The caller gates on
-    instance type (_PHYSICAL_MESH_PLATFORMS) so only the validated 8x8 fabrics use
+    The physical rank lines come from :func:`_mesh_lines` at the configured LNC. The caller
+    gates on instance type (_PHYSICAL_MESH_PLATFORMS) so only the validated 8x8 fabrics use
     this path.
     """
+    from vllm_omni_neuron import envs as omni_envs
+
     world = tp_size * cp_size * cfg_size
-
-    from vllm_neuron.parallel.neuron_parallel_state import _build_2d_mesh
-
-    rows, cols = _build_2d_mesh(list(range(64)), row_size=8, num_rows=8)
+    rows, cols = _mesh_lines(omni_envs.NEURON_LOGICAL_NC_CONFIG or 2)
 
     if cp_size == 8:
         # Layout A: CP = columns; the row factors into TP blocks + CFG strides.
@@ -424,3 +472,78 @@ def register_replica_groups(tp_size: int, cp_size: int) -> None:
 
     if cfg_size > 1:
         _register(get_cfg_group().device_group, cfg_groups)
+
+
+def stamp_rank_tensors(device) -> list:
+    """Stamp an on-device ``rank_in_group_tensor`` on every TP / CP / CFG group.
+
+    ``shard_select`` derives each rank's shard offset from the group's stamped rank
+    tensor, a runtime graph input, so every rank traces one identical graph and the
+    compile collapses to a single shared NEFF. Slicing by the Python-int
+    ``rank_in_group`` instead bakes a per-rank constant into the graph and compiles
+    one NEFF per rank.
+
+    vllm-neuron's ``stamp_spmd_rank_tensors`` only walks vLLM's group registry.
+    omni's coordinators (CP, CFG, and the TP group the physical-mesh override
+    rebuilds) are not in it, so they are stamped here explicitly. Must be called
+    AFTER ``override_groups_with_physical_mesh`` so the live groups are the ones
+    stamped. Groups that are already stamped keep their tensor.
+
+    Args:
+        device: Target device for the stamped tensors (e.g. ``"neuron:0"``).
+
+    Returns:
+        The stamped tensors; the caller keeps them alive for the worker's lifetime.
+    """
+    import torch
+    from vllm_neuron.parallel.neuron_parallel_state import (
+        stamp_spmd_rank_tensors,
+        try_get_rank_in_group_tensor,
+    )
+
+    stamped = stamp_spmd_rank_tensors(device)
+    for group in (get_tp_group(), get_cp_group(), get_cfg_group()):
+        if try_get_rank_in_group_tensor(group) is None:
+            group.rank_in_group_tensor = torch.tensor(
+                [group.rank_in_group], dtype=torch.int32, device=device
+            )
+            stamped.append(group.rank_in_group_tensor)
+    return stamped
+
+
+def initialize_parallel_groups(
+    device,
+    *,
+    tensor_parallel_size: int = 1,
+    sequence_parallel_size: int | None = None,
+    ulysses_degree: int = 1,
+    ring_degree: int = 1,
+    cfg_parallel_size: int = 1,
+    data_parallel_size: int | None = None,
+    pipeline_parallel_size: int = 1,
+) -> list:
+    """Build omni's parallel groups, apply the Trn2 mesh override, then stamp rank tensors.
+
+    The order matters: the mesh override replaces the TP / CP / CFG group objects, so
+    stamping must come after it. The worker and the hardware tests both call this so
+    the sequence lives in one place. Arguments are forwarded to omni's
+    ``initialize_model_parallel``; the CP degree defaults to ``ulysses_degree *
+    ring_degree`` when ``sequence_parallel_size`` is unset.
+
+    Returns:
+        The stamped rank tensors (each group also holds its own).
+    """
+    initialize_model_parallel(
+        data_parallel_size=data_parallel_size,
+        cfg_parallel_size=cfg_parallel_size,
+        sequence_parallel_size=sequence_parallel_size,
+        ulysses_degree=ulysses_degree,
+        ring_degree=ring_degree,
+        tensor_parallel_size=tensor_parallel_size,
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    cp_size = sequence_parallel_size or ((ulysses_degree or 1) * (ring_degree or 1))
+    override_groups_with_physical_mesh(
+        tp_size=tensor_parallel_size, cp_size=cp_size, cfg_size=cfg_parallel_size or 1
+    )
+    return stamp_rank_tensors(device)

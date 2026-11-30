@@ -1,0 +1,30 @@
+# LTX-2 audio-video diffusion: one diffusion stage. examples/ltx2/run.py uses this file
+# by default. The mesh is TP 4 x SP 4 x guidance 4 = 64 NeuronCores.
+stage_args:
+  - stage_id: 0
+    stage_type: diffusion
+    final_output: true
+    final_output_type: video          # The audio goes in multimodal_output.
+    runtime:
+      process: true
+      devices: "0-63"
+      max_batch_size: 1
+    engine_args:
+      model_class_name: LTX2Pipeline   # NeuronLTX2Pipeline, from the PIPELINE_REGISTRY of
+                                       # vllm_omni_neuron/diffusion/models/ltx2
+      model_stage: diffusion
+      dtype: bfloat16
+      # The pipeline reads the LTX-2 model fields (for example cross_attention_adaln)
+      # from __metadata__["config"] of the checkpoint.
+      parallel_config:
+        tensor_parallel_size: 4
+        # ulysses_degree is the LTX-2 SP size. The SP group shards the video sequence.
+        # This is different from onboarding-models.md Step 3, which sets ring_degree.
+        # The pipeline disables the Ulysses all-to-all, and the video self-attention
+        # exchanges K/V in a ring over the SP group (see ltx2_fused_attention.py and
+        # ltx2_attention.py). examples/ltx2/run.py reads the SP size from ulysses_degree.
+        # Keep ring_degree 1.
+        ulysses_degree: 4
+        ring_degree: 1
+        cfg_parallel_size: 4           # One guidance branch on each replica (cond,
+                                       # uncond, perturbed, modality)

@@ -1,0 +1,29 @@
+# TeaCache for 480p_t2v_distilled — 64-core, 480x848 / 121 frames.
+#
+# hunyuan_stage_tp4cp16_121f.yaml plus `cache_backend` and `cache_config`. The coefficients and
+# threshold are calibrated for this variant and geometry only.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 480
+      width: 848
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+      # Same collective chunk as hunyuan_stage_tp4cp16_121f.yaml (see there).
+      env:
+        NEURON_RT_CC_CHUNK_SIZE: "16777216"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      cache_backend: tea_cache
+      cache_config:
+        rel_l1_thresh: 0.09
+        coefficients: [0.0, -348.76257496571816, 96.05381097755459, -6.156050999816733, 0.1320693734824527]
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 16

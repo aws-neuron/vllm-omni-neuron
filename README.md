@@ -15,10 +15,19 @@ validation and performance benchmarking.
 |---|---|---|---|---|---|---|
 | Wan2.2 | T2V-A14B | Text to video | Trn2, Trn3 | ✅ | ✅ | In progress |
 | Wan2.2 | I2V-A14B | Image to video | Trn2, Trn3 | ✅ | ✅ | In progress |
+| FLUX.1 | dev | Text to image | Trn2, Trn3 | ✅ | ✅ | In progress |
+| HunyuanVideo-1.5 | T2V (480p, 720p) | Text to video | Trn2, Trn3 | ✅ | ✅ | In progress |
+| LTX-2.3 | 22B dev | Text to video and image to video, with audio | Trn2, Trn3 | Reference comparison | ✅ | In progress |
+| FLUX.3 | Action (DROID) | Robot actions | Trn2 | ✅ | ✅ | In progress |
+| LingBot-World-V2 | 14B causal-fast | Real-time camera-controlled image to video | Trn2, Trn3 | ✅ | ✅ | In progress |
 
 - **Correctness** — Accuracy validation passing (VBench and reference comparison)
 - **Perf Test** — Performance benchmark tests tracked across releases
 - **Perf Tuning** — Active optimization work being done
+- **Reference comparison** — The components pass the comparisons with CPU references.
+  VBench validation is pending
+- **FLUX.3 Action** — Correctness is the comparison of its actions with CPU FP32 and BF16
+  references; VBench does not apply to a robot policy
 
 See the [model cards](docs/models/) for recommended configurations, accuracy
 results, and known limitations.
@@ -30,7 +39,7 @@ results, and known limitations.
 
 Install into a prepared Neuron SDK environment that already provides the compiler,
 NKI, `libtorch-neuronx-lite`, PyTorch, vLLM, and vLLM-Neuron. Use an environment
-matching this branch's [compatibility matrix](#version) and
+matching the [compatibility matrix](#version) and
 [vLLM package requirements](requirements/core.txt).
 
 See the [setup guide](docs/getting-started/setup-guide.md) for host prerequisites,
@@ -41,14 +50,8 @@ To install the plugin from source into an existing Neuron environment:
 ```bash
 git clone https://github.com/aws-neuron/vllm-omni-neuron.git
 cd vllm-omni-neuron
-python -m pip install --extra-index-url https://pip.repos.neuron.amazonaws.com \
-  . ./stubs/cosmos-guardrail
+python -m pip install --extra-index-url https://pip.repos.neuron.amazonaws.com .
 ```
-
-The local stub satisfies Omni's Cosmos dependency without installing its
-implementation or dependencies. Neuron Wan does not use Cosmos3 guardrails.
-Pass the stub path when upgrading or reinstalling as well; see the
-[stub documentation](stubs/cosmos-guardrail/README.md) for its scope.
 
 ## Quick start
 
@@ -96,6 +99,7 @@ and tested on Neuron hardware for at least one supported model.
 | **Compilation** | `torch.compile` | ✅ |
 | | Compile cache (reusable Neuron artifacts) | ✅ |
 | **Acceleration** | Cache-DiT | ✅ |
+| | TeaCache (HunyuanVideo-1.5) | ✅ |
 | **Precision** | BF16 | ✅ |
 | | FP8 ROW_MX projections (Wan2.2 T2V, Trn3) | ✅ |
 
@@ -151,12 +155,13 @@ Start with:
 ## Version
 
 The vLLM Omni Neuron plugin version follows the format
-`<vLLM Omni version>.<plugin version>` (e.g., `0.29.0.0.2.0` means vLLM Omni
-0.29.0, plugin version 0.2.0).
+`<vLLM Omni version>.<plugin version>` (e.g., `0.32.0.0.3.0` means vLLM Omni
+0.32.0, plugin version 0.3.0).
 
 | vLLM Omni Neuron Plugin | vLLM Omni Version | Neuron SDK | Instance Support | Status | Documentation |
 |---|---|---|---|---|---|
-| 0.29.0.0.2.0 (latest) | 0.29.0rc1 | 2.33 | Trn2, Trn3 | Beta | [vLLM Omni Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/index.html) |
+| 0.32.0.0.3.0 (latest) | 0.32.0 | 2.34 | Trn2, Trn3 | Beta | [Repository docs](docs/) |
+| 0.29.0.0.2.0 | 0.29.0rc1 | 2.33 | Trn2, Trn3 | Beta | [vLLM Omni Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/index.html) |
 | 0.24.0.0.1.0 | 0.24.0 | 2.32 | Trn2, Trn3 | Beta | [vLLM Omni Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/index.html) |
 
 ## Issues

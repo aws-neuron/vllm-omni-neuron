@@ -61,8 +61,12 @@ from .qkv_cte_utils import (
 NUM_HW_PSUM_BANKS = 8
 MAX_STREAM_SHUFFLE_PARTITIONS = 32
 NUM_MX_WEIGHT_BUFFERS = 2
+# Streamed [128, I-group] weight chunks of the I-group tiled BF16 path (across-heads QK norm).
+NUM_BF16_WEIGHT_CHUNK_BUFFERS = 4
 MX_NEUTRAL_SCALE = 127  # MX scale exponent bias: 2^(127-127) = 2^0 = 1.0 (no scaling)
 NUM_QKV_SEGMENTS = 3  # Q, K, V
+# Smallest free size of the across-heads norm's SBUF all-reduce buffers (a smaller one faults the runtime).
+_AR_MIN_FREE = 512
 
 
 def _get_psum_bank_size() -> int:
@@ -563,6 +567,15 @@ def qkv_cte(
     if cfg.strided_input_config is not None:
         _validate_strided_input_config(user_inputs, dims=dims)
 
+    # ROW_MX: when the full-width SBUF buffers of the fused projection cannot fit, keep one fused call
+    # but hold only one I-group of the output and of the weight chunks in SBUF (narrow I-tiles, see
+    # _qkv_cte_mx_impl).
+    narrow_i_tiles = quantization_type == QuantizationType.ROW_MX and (
+        _row_mx_fused_sbuf_lower_bound(cfg, dims) > cfg.total_available_sbuf_space_to_this_kernel
+    )
+    if narrow_i_tiles:
+        _validate_row_mx_narrow_i_tiles(user_inputs, cfg, dims, k_cos_cache, k_sin_cache)
+
     # HBM tensor name prefix: use sbm prefix when provided to avoid name collisions.
     _hbm_name_prefix = (sbm.get_name_prefix() + "_") if sbm is not None and sbm.get_name_prefix() else ""
 
@@ -667,6 +680,7 @@ def qkv_cte(
             k_scale_hbm=k_scale,
             v_scale_hbm=v_scale,
             slot_mapping_hbm=slot_mapping,
+            narrow_i_tiles=narrow_i_tiles,
         )
     else:
         _qkv_cte_impl(
@@ -734,6 +748,106 @@ def qkv_cte(
         nisa.core_barrier(output_hbm, (0, 1))
 
     return output_hbm
+
+
+def _row_mx_fused_sbuf_lower_bound(cfg: QKV_CTE_Config, dims: QKV_CTE_Dims) -> int:
+    """Lower bound, in bytes per partition, of the SBUF that the ROW_MX path of _qkv_cte_mx_impl holds.
+
+    Counts only buffers that the full-width ROW_MX path always allocates, at their smallest size,
+    and that are all live when it allocates its first output tile:
+      - the weight buffers: NUM_MX_WEIGHT_BUFFERS chunks of [P, 1, I] x4 (full prefetch holds all
+        H-tiles instead, which is fewer only when H <= 512),
+      - one output tile [P, I], and the bias [P, I] (with bias),
+      - the per-channel weight scale [P, I] float32,
+      - the hidden quantization tile [P, H_128_tiles, P] x4,
+      - with the across-heads QK norm: the sum(x**2) scratch [P, q_dim] float32 and the
+        sum(x**2), all-reduce and reciprocal RMS buffers [P, >= _AR_MIN_FREE] float32.
+    Every other buffer only adds to this. So when the bound is larger than the SBUF budget, the
+    full-width path cannot fit, and a config that fits today never takes the narrow I-tile path.
+    The bound has no S_shard term, so both LNC programs take the same path.
+
+    Known limit: the bound leaves out the buffers of the across-heads norm's apply pass (Step 10c),
+    so a config can stay under it, not fit at full width, and fail with the SBUF OOM as before
+    (for example H = 5120 at TP=1 with 34 or 35 heads and bias). No caller uses these shapes.
+    """
+    P_MAX = nl.tile_size.pmax
+    H_128_tiles = div_ceil(dims.H, P_MAX * 4)
+    mm_bytes = sizeinbytes(cfg.compute_mm_dtype)
+
+    total = min(NUM_MX_WEIGHT_BUFFERS, H_128_tiles) * dims.I * sizeinbytes(nl.float8_e4m3fn_x4)
+    total += dims.I * mm_bytes
+    if cfg.add_bias:
+        total += dims.I * mm_bytes
+    total += dims.I * sizeinbytes(nl.float32)
+    total += H_128_tiles * P_MAX * sizeinbytes(nl.float8_e4m3fn_x4)
+    if _is_across_heads_norm(cfg):
+        total += dims.q_dim * sizeinbytes(nl.float32)  # sumsq_scratch_sb
+        total += 3 * _AR_MIN_FREE * sizeinbytes(nl.float32)  # sumsq_accum_sb, inv_rms_sb, inv_rms_out_sb
+    return total
+
+
+def _validate_row_mx_narrow_i_tiles(
+    args: QKV_CTE_UserInput,
+    cfg: QKV_CTE_Config,
+    dims: QKV_CTE_Dims,
+    k_cos_cache: Optional[nl.NkiTensor],
+    k_sin_cache: Optional[nl.NkiTensor],
+) -> None:
+    """Reject the features that the narrow I-tile ROW_MX path does not support.
+
+    The narrow path keeps only one I-group of each output tile in SBUF and stores it to the BSD
+    output before the next I-group. So it needs the plain PSUM eviction (no per-head QK norm or RoPE
+    epilogue, which reads every I-group of an S tile at once). A caller output_hbm or sbm is not
+    tested in this mode, so it is rejected too. These configs could not fit in SBUF before either, so
+    each assert only replaces an SBUF OOM with the reason.
+    """
+    prefix = (
+        f"[QKV CTE Kernel] The ROW_MX projection does not fit in SBUF at full width (I = {dims.I}), and the"
+        " narrow I-tile path"
+    )
+    pre = cfg.qk_norm_pre_rope
+    post = cfg.qk_norm_post_rope
+    kernel_assert(
+        cfg.output_layout == QKVOutputLayout.BSD,
+        f"{prefix} needs output_layout=BSD, got {cfg.output_layout}.",
+    )
+    kernel_assert(
+        not cfg.use_kv_cache,
+        f"{prefix} does not support the KV cache write, got k_cache set={args.k_cache is not None},"
+        f" v_cache set={args.v_cache is not None}.",
+    )
+    kernel_assert(
+        args.strided_input_config is None,
+        f"{prefix} does not support strided input, got strided_input_config={args.strided_input_config}.",
+    )
+    kernel_assert(
+        args.output_hbm is None,
+        f"{prefix} is not tested with a caller output_hbm, got output_hbm with shape"
+        f" {args.output_hbm.shape if args.output_hbm is not None else None}.",
+    )
+    kernel_assert(
+        args.sbm is None,
+        f"{prefix} is not tested with a caller sbm, got sbm set={args.sbm is not None}.",
+    )
+    # _validate_across_heads_norm checks the across-heads norm itself (on both paths).
+    kernel_assert(
+        (pre is None and post is None) or _is_across_heads_norm(cfg),
+        f"{prefix} supports QK norm only as RMS_NORM_ACROSS_HEADS, or no QK norm, got"
+        f" qk_norm_pre_rope q_norm={pre.q_norm if pre is not None else None},"
+        f" k_norm={pre.k_norm if pre is not None else None},"
+        f" qk_norm_post_rope q_norm={post.q_norm if post is not None else None},"
+        f" k_norm={post.k_norm if post is not None else None}.",
+    )
+    kernel_assert(
+        not cfg.fused_rope or _is_across_heads_norm(cfg),
+        f"{prefix} supports fused RoPE only with RMS_NORM_ACROSS_HEADS QK norm (the per-head RoPE epilogue"
+        f" needs one I-group), got fused_rope={cfg.fused_rope} without an across-heads norm.",
+    )
+    kernel_assert(
+        k_cos_cache is None and k_sin_cache is None,
+        f"{prefix} does not support K RoPE caches, got k_cos_cache set={k_cos_cache is not None},"
+        f" k_sin_cache set={k_sin_cache is not None}.",
+    )
 
 
 def _compute_and_store_squared_sum(segment_sb, squared_scratch_sb, squared_sum_sb, squared_sum_dst):
@@ -1692,6 +1806,42 @@ def _qkv_cte_impl(
     ######################## QK-Norm SBUF Allocations ########################################
     qk_norm_bufs = _allocate_qk_norm_buffers(cfg, dims, sbm, nl.tile_size.pmax)
     _has_qk_norm = qk_norm_bufs is not None
+    across_heads_qk_norm = _is_across_heads_norm(cfg)
+
+    # BF16 DistributedRMSNorm state. Keep one Q/K sum-of-squares column per sequence tile
+    # resident in SBUF, reduce it once across TP after projection, then re-read Q/K for the
+    # norm+RoPE apply pass. This mirrors the MX path without changing the BF16 matmul format.
+    sumsq_accum_sb = None
+    sumsq_scratch_sb = None
+    inv_rms_sb = None
+    inv_rms_out_sb = None
+    across_heads_rg = None
+    num_S_tiles_shard = 0
+    if across_heads_qk_norm:
+        _validate_across_heads_norm(cfg, dims)
+        # The I-group tiled schedule below is the only BF16 projection that feeds the apply pass.
+        kernel_assert(
+            cfg.quantization_config.quantization_type == QuantizationType.NONE
+            and cfg.strided_input_config is None,
+            "[QKV CTE Kernel] RMS_NORM_ACROSS_HEADS on the non-MX path supports only unquantized"
+            f" input without strided input, got quantization_type={cfg.quantization_config.quantization_type},"
+            f" strided_input_config={cfg.strided_input_config}.",
+        )
+        num_S_tiles_shard = math.ceil(S_shard / nl.tile_size.pmax)
+        ar_free = max(2 * num_S_tiles_shard, _AR_MIN_FREE)
+        sumsq_accum_sb = sbm.alloc_stack((nl.tile_size.pmax, ar_free), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=sumsq_accum_sb, value=0)
+        inv_rms_sb = sbm.alloc_stack((nl.tile_size.pmax, ar_free), dtype=nl.float32, buffer=nl.sbuf)
+        # The reciprocal RMS goes to its own buffer, never over the all-reduce destination: a TP
+        # peer can still be reading this rank's inv_rms_sb after our all-reduce completes locally
+        # (see the same buffer in _qkv_cte_mx_impl).
+        inv_rms_out_sb = sbm.alloc_stack((nl.tile_size.pmax, ar_free), dtype=nl.float32, buffer=nl.sbuf)
+        sumsq_scratch_sb = sbm.alloc_stack((nl.tile_size.pmax, dims.q_dim), dtype=nl.float32, buffer=nl.sbuf)
+        if cfg.replica_groups is not None:
+            replica_group_lists = []
+            for replica_group in cfg.replica_groups:
+                replica_group_lists.append(list(replica_group))
+            across_heads_rg = ReplicaGroup(replica_group_lists)
 
     ######################## Choose Multi-Buffering Degree ###################################
 
@@ -1702,9 +1852,22 @@ def _qkv_cte_impl(
     It assumes current tensor shapes, and its "look-ahead", e.g. pre-calculates SBUF space ahead of time.
     Note: In auto-allocation mode, sbuf space calculations do not make sense, but they do not break the kernel correctness.
     """
-    s_multi_buffer_degree, projected_sbuf_taken_space_after_multi_buffer = _multi_buffering_degree_for_seqlen(
-        cfg=cfg, dims=dims, sbm=sbm, qkv_in_scale=qkv_in_scale
+    # The across-heads BF16 path (Wan TP self-attention) has its own I-group tiled schedule; every
+    # other BF16 config keeps the generic planner below unchanged.
+    bf16_i_group_tiling = (
+        across_heads_qk_norm and cfg.quantization_config.quantization_type == QuantizationType.NONE
     )
+    n_resident_h_tiles = 0
+    if bf16_i_group_tiling:
+        (
+            s_multi_buffer_degree,
+            n_resident_h_tiles,
+            projected_sbuf_taken_space_after_multi_buffer,
+        ) = _bf16_across_heads_schedule(cfg=cfg, dims=dims)
+    else:
+        s_multi_buffer_degree, projected_sbuf_taken_space_after_multi_buffer = _multi_buffering_degree_for_seqlen(
+            cfg=cfg, dims=dims, sbm=sbm, qkv_in_scale=qkv_in_scale
+        )
 
     # Block is PMAX * multi_buffer_degree, e.g.  process [128 * 4, H] elements of S at once.
     S_BLOCK_SIZE = s_multi_buffer_degree * min(dims.S_shard, nl.tile_size.pmax)
@@ -1712,9 +1875,26 @@ def _qkv_cte_impl(
 
     ######################## Weight Prefetching: Enough Space Left ?  #########################
 
-    use_weight_prefetch = _use_weight_prefetch(
+    use_weight_prefetch = (not bf16_i_group_tiling) and _use_weight_prefetch(
         projected_sbuf_taken_space_after_multi_buffer, cfg=cfg, dims=dims, sbm=sbm
     )
+
+    # Graduated prefetch for the I-group tiled path: the first n_resident_h_tiles 128-row tiles
+    # of the weight stay in SBUF for the whole call; the rest are streamed once per S-block.
+    bf16_resident_weights_sb = None
+    if bf16_i_group_tiling and n_resident_h_tiles > 0:
+        bf16_resident_weights_sb = sbm.alloc_stack(
+            (nl.tile_size.pmax, n_resident_h_tiles, I), dtype=cfg.weights_dtype, buffer=nl.sbuf
+        )
+        for i_tile_H in nl.affine_range(n_resident_h_tiles):
+            h_tile_sz = min(nl.tile_size.pmax, H - i_tile_H * nl.tile_size.pmax)
+            nisa.dma_copy(
+                dst=bf16_resident_weights_sb[0:h_tile_sz, i_tile_H, 0:I],
+                src=fused_qkv_weights_hbm.slice(
+                    0, i_tile_H * nl.tile_size.pmax, i_tile_H * nl.tile_size.pmax + h_tile_sz
+                ),
+                dge_mode=dge_mode.hwdge,
+            )
 
     if use_weight_prefetch:
         """
@@ -1816,17 +1996,21 @@ def _qkv_cte_impl(
                     )
 
             # RoPE buffers: cos [pmax, d_head], sin [pmax, d_head//2], scratch [pmax, d_head*2]
-            rope_bufs = _allocate_rope_buffers(
-                cfg,
-                dims,
-                sbm,
-                nl.tile_size.pmax,
-                num_S_tiles_in_block,
-                _has_qk_norm,
-                cos_cache_hbm,
-                sin_cache_hbm,
-                k_cos_cache_hbm=k_cos_cache_hbm,
-                k_sin_cache_hbm=k_sin_cache_hbm,
+            rope_bufs = (
+                None
+                if across_heads_qk_norm
+                else _allocate_rope_buffers(
+                    cfg,
+                    dims,
+                    sbm,
+                    nl.tile_size.pmax,
+                    num_S_tiles_in_block,
+                    _has_qk_norm,
+                    cos_cache_hbm,
+                    sin_cache_hbm,
+                    k_cos_cache_hbm=k_cos_cache_hbm,
+                    k_sin_cache_hbm=k_sin_cache_hbm,
+                )
             )
             #########################  End of Allocations for Multi-Buffered tensors ##################################
 
@@ -2114,7 +2298,8 @@ def _qkv_cte_impl(
             # Each column of 512 size of rhs (weights) is accumulated to a distinct PSUM bank.
             # Since kernel assumes I <= 4096 (=psum_banks * 512), we have enough banks to accumulate all columns without COPYs of intermediate results.
             psum_bank_size = _get_psum_bank_size()
-            qkv_MM_num_psum_banks_needed = dims.num_512_tiles_per_I * num_S_tiles_in_block
+            # The I-group tiled path allocates its own PSUM banks per I-group (below).
+            qkv_MM_num_psum_banks_needed = 0 if bf16_i_group_tiling else dims.num_512_tiles_per_I * num_S_tiles_in_block
             qkv_MM_output_psum = []
             for bank_id in nl.affine_range(qkv_MM_num_psum_banks_needed):
                 if cfg.use_auto_allocation:
@@ -2133,25 +2318,25 @@ def _qkv_cte_impl(
 
             """
             Multiply transposed input_sb @ weight tensor.
-            
+
             The following loop reads from transposed input_sb(i_tile_S, 128, H),
             and outputs to psum_buffer(psum_banks_used, 128, 512).
-            
+
             * Loop Structure of QKV Projection (in the case of non-prefetched weights):
             * Here,  weight_load_block_size_per_H = 1024.
             for each WEIGHT_BLOCK of 1024 size (along H):
-                Load [1024, I] of weights to SBUF at once.  
-                * We have 8 * [128, I] sub-tiles of H in a single load.           
-                
+                Load [1024, I] of weights to SBUF at once.
+                * We have 8 * [128, I] sub-tiles of H in a single load.
+
                 for each row of S buffer:                  ( e.g. 1, [128, H] sized rows)
                     for jth_subtile 0 to 8:                       (1024 / 128 = 8)
                         for each 512 column tile of weights (along I)
                             Multiply (weights) tile [128, 512] with the corresponding (input) tile in transposes_input_row [128, 128].
-                            * Each of 512 tiles (columns in I) is accumulated to a different PSUM bank. 
+                            * Each of 512 tiles (columns in I) is accumulated to a different PSUM bank.
             """
 
             # Allocate weights here, if not prefetched already.
-            if not use_weight_prefetch:
+            if not use_weight_prefetch and not bf16_i_group_tiling:
                 # Load weights [weight_load_block_size_per_H=1024, I] at a time.
                 # Default weight constants are meant for non-prefetches case (they are over-written in case of prefetching)
                 # Note: Projection uses num_weight_buffers and weight_load_block_size_per_H for indexing regardless of use_weight_prefetch.
@@ -2177,8 +2362,156 @@ def _qkv_cte_impl(
                         )
                     )
 
+            if bf16_i_group_tiling:
+                """
+                I-group tiled BF16 projection (across-heads QK norm only):
+
+                for each I-group (banks_per_group 512-wide output tiles):
+                    for each 128-row H tile:
+                        resident tile (h < n_resident_h_tiles): use bf16_resident_weights_sb, loaded once
+                        streamed tile: load only this I-group's columns into a chunk buffer
+                        for each S tile of the block: matmul into this group's PSUM banks
+                    evict the group's banks (+ bias) to output_sb
+
+                Each S-block streams the non-resident part of the weight matrix exactly once (each
+                I-group fetches only its own columns), so the weight traffic scales with the number
+                of S-blocks, i.e. inversely with the multi-buffering degree. The input DMA transpose
+                is I-independent, so it runs in the first I-group only.
+                """
+                F_MAX = nl.tile_size.psum_fmax
+                P_MAX = nl.tile_size.pmax
+                # The 8 PSUM banks are shared by the S tiles of a block, so the output width is
+                # processed in groups of banks_per_group 512-wide tiles. banks_per_group comes from the
+                # planned (full-block) degree, not this block's tile count, so the I-group-wide chunk
+                # buffers sized by the planner fit the tail block too.
+                banks_per_group = min(dims.num_512_tiles_per_I, NUM_HW_PSUM_BANKS // s_multi_buffer_degree)
+                num_i_groups = math.ceil(dims.num_512_tiles_per_I / banks_per_group)
+                xpose_block_rows = dims.WEIGHT_LOAD_BLOCK_SIZE_PER_H_DEFAULT
+                xpose_tiles_per_block = xpose_block_rows // P_MAX
+                num_xpose_blocks = math.ceil(H / xpose_block_rows)
+                num_h_tiles = dims.num_128_tiles_per_H
+                num_streamed_h_tiles = num_h_tiles - n_resident_h_tiles
+                chunk_width = min(I, banks_per_group * F_MAX)
+                weight_chunks_sb = []
+                if num_streamed_h_tiles > 0:
+                    for _ in range(NUM_BF16_WEIGHT_CHUNK_BUFFERS):
+                        weight_chunks_sb.append(
+                            sbm.alloc_stack((P_MAX, chunk_width), dtype=cfg.weights_dtype, buffer=nl.sbuf)
+                        )
+
+                for i_group in range(num_i_groups):
+                    k_tile_I_start = i_group * banks_per_group
+                    banks_this_group = min(banks_per_group, dims.num_512_tiles_per_I - k_tile_I_start)
+                    group_i_offset = k_tile_I_start * F_MAX
+                    group_i_sz = min(banks_this_group * F_MAX, I - group_i_offset)
+
+                    # Give every I-group a distinct PSUM lifetime before reusing the same physical
+                    # banks; otherwise the compiler can merge adjacent accumulations.
+                    group_psum = []
+                    for bank_id in nl.affine_range(banks_per_group * num_S_tiles_in_block):
+                        if cfg.use_auto_allocation:
+                            group_psum.append(nl.ndarray((P_MAX, F_MAX), dtype=nl.float32, buffer=nl.psum))
+                        else:
+                            group_psum.append(
+                                nl.ndarray(
+                                    (P_MAX, F_MAX),
+                                    dtype=nl.float32,
+                                    buffer=nl.psum,
+                                    address=(0, bank_id * psum_bank_size),
+                                )
+                            )
+
+                    for i_xpose_block in nl.affine_range(num_xpose_blocks):
+                        xpose_offset = i_xpose_block * xpose_block_rows
+                        xpose_num_h_tiles = min(xpose_tiles_per_block, math.ceil((H - xpose_offset) / P_MAX))
+
+                        # Input transposition is I-independent: populate it in the first I-group
+                        # and reuse it for every later group.
+                        if cfg.load_input_with_DMA_transpose and i_group == 0:
+                            for i_tile_S in nl.affine_range(num_S_tiles_in_block):
+                                s_tile_local_offset = i_block_S * S_BLOCK_SIZE + i_tile_S * P_MAX
+                                s_tile_sz = min(P_MAX, S_shard - s_tile_local_offset)
+                                _dma_xpose_input_non_strided(
+                                    input_sb,
+                                    input_hbm,
+                                    i_tile_S,
+                                    dims,
+                                    i_batch,
+                                    xpose_offset,
+                                    s_tile_local_offset,
+                                    s_tile_sz,
+                                    xpose_num_h_tiles,
+                                    H,
+                                )
+
+                        for j_h_tile in nl.affine_range(xpose_num_h_tiles):
+                            h_tile = i_xpose_block * xpose_tiles_per_block + j_h_tile
+                            h_offset = h_tile * P_MAX
+                            h_tile_sz = min(P_MAX, H - h_offset)
+                            is_resident = h_tile < n_resident_h_tiles
+                            if not is_resident:
+                                # Rotate the chunk buffers continuously across I-groups so the load
+                                # of the next group's first tile does not wait on this group's last.
+                                chunk_idx = (i_group * num_streamed_h_tiles + h_tile - n_resident_h_tiles) % (
+                                    NUM_BF16_WEIGHT_CHUNK_BUFFERS
+                                )
+                                nisa.dma_copy(
+                                    dst=weight_chunks_sb[chunk_idx][0:h_tile_sz, 0:group_i_sz],
+                                    src=fused_qkv_weights_hbm.slice(0, h_offset, h_offset + h_tile_sz).slice(
+                                        1, group_i_offset, group_i_offset + group_i_sz
+                                    ),
+                                    dge_mode=dge_mode.hwdge,
+                                )
+
+                            for i_tile_S in nl.affine_range(num_S_tiles_in_block):
+                                s_tile_local_offset = i_block_S * S_BLOCK_SIZE + i_tile_S * P_MAX
+                                s_tile_sz = min(P_MAX, S_shard - s_tile_local_offset)
+                                for k_local in nl.affine_range(banks_this_group):
+                                    k_tile_I = k_tile_I_start + k_local
+                                    i_tile_sz = min(F_MAX, I - F_MAX * k_tile_I)
+                                    if is_resident:
+                                        moving = bf16_resident_weights_sb[
+                                            0:h_tile_sz, h_tile, nl.ds(F_MAX * k_tile_I, i_tile_sz)
+                                        ]
+                                    else:
+                                        moving = weight_chunks_sb[chunk_idx][
+                                            0:h_tile_sz, nl.ds(F_MAX * k_tile_I - group_i_offset, i_tile_sz)
+                                        ]
+                                    nisa.nc_matmul(
+                                        # [S,H]->[H,S] was transposed in place, so h_offset indexes S.
+                                        stationary=input_sb[i_tile_S][0:h_tile_sz, nl.ds(h_offset, s_tile_sz)],
+                                        moving=moving,
+                                        dst=group_psum[i_tile_S * banks_per_group + k_local][0:s_tile_sz, 0:i_tile_sz],
+                                    )
+
+                    for i_tile_S in nl.affine_range(num_S_tiles_in_block):
+                        s_tile_local_offset = i_block_S * S_BLOCK_SIZE + i_tile_S * P_MAX
+                        s_tile_sz = min(P_MAX, S_shard - s_tile_local_offset)
+                        _evict_psum_to_sbuf(
+                            qkv_MM_output_psum=group_psum,
+                            output_sb=output_sb,
+                            i_tile_S=i_tile_S,
+                            s_tile_sz=s_tile_sz,
+                            cfg=cfg,
+                            dims=dims,
+                            bias_sb=bias_sb if cfg.add_bias else None,
+                            I=I,
+                            use_static_dequant=False,
+                            mx_dequant_sb=None,
+                            rope_bufs=None,
+                            i_batch=i_batch,
+                            s_tile_local_offset=s_tile_local_offset,
+                            qk_norm_bufs=qk_norm_bufs,
+                            psum_banks_this_group=group_psum[
+                                i_tile_S * banks_per_group : i_tile_S * banks_per_group + banks_this_group
+                            ],
+                            k_tile_I_start=k_tile_I_start,
+                        )
+
             # If use_weight_prefetch, then NUM_WEIGHT_LOADS_PER_H == 1.
-            for i_weight_load in nl.affine_range(num_weight_load_blocks_per_H):
+            for i_weight_load in nl.affine_range(
+                0 if bf16_i_group_tiling else num_weight_load_blocks_per_H
+            ):
                 weight_load_offset = i_weight_load * weight_load_block_size_per_H
                 curr_num_128_H_subtiles_per_weight_block = min(
                     max_num_128_H_subtiles_per_weight_block,
@@ -2417,7 +2750,9 @@ def _qkv_cte_impl(
             # Store results to SBUF before copying them to HBM output_tensor.
 
             # We have one matmult result per each 512 tile/column of weights stored in psum_buffer[bank_index].
-            for i_tile_S in nl.affine_range(num_S_tiles_in_block):
+            for i_tile_S in nl.affine_range(
+                0 if bf16_i_group_tiling else num_S_tiles_in_block
+            ):
                 s_tile_local_offset = i_block_S * S_BLOCK_SIZE + i_tile_S * nl.tile_size.pmax
                 s_tile_sz = min(nl.tile_size.pmax, S_shard - s_tile_local_offset)
 
@@ -2575,6 +2910,31 @@ def _qkv_cte_impl(
 
                 # End of i_tile_S loop.
 
+            # Across-heads QK norm: add each S tile's Q and K sum(x**2) to its column of the
+            # SBUF-resident accumulator (Q in columns [0, num_S_tiles_shard), K after them).
+            if across_heads_qk_norm:
+                for i_tile_S in range(num_S_tiles_in_block):
+                    s_tile_local_offset = i_block_S * S_BLOCK_SIZE + i_tile_S * nl.tile_size.pmax
+                    s_tile_sz = min(nl.tile_size.pmax, S_shard - s_tile_local_offset)
+                    global_tile = i_block_S * (S_BLOCK_SIZE // nl.tile_size.pmax) + i_tile_S
+                    nisa.activation_reduce(
+                        sumsq_scratch_sb[0:s_tile_sz, 0 : dims.q_dim],
+                        op=nl.square,
+                        data=output_sb[i_tile_S][0:s_tile_sz, 0 : dims.q_dim],
+                        reduce_op=nl.add,
+                        reduce_res=sumsq_accum_sb[0:s_tile_sz, global_tile : global_tile + 1],
+                    )
+                    if dims.num_kv_heads > 0:
+                        nisa.activation_reduce(
+                            sumsq_scratch_sb[0:s_tile_sz, 0 : dims.kv_dim],
+                            op=nl.square,
+                            data=output_sb[i_tile_S][0:s_tile_sz, dims.q_dim : dims.q_dim + dims.kv_dim],
+                            reduce_op=nl.add,
+                            reduce_res=sumsq_accum_sb[
+                                0:s_tile_sz, num_S_tiles_shard + global_tile : num_S_tiles_shard + global_tile + 1
+                            ],
+                        )
+
             #######################################################################################################
             # Step 6: Store SBUF results back to HBM, using given output layout.
             #######################################################################################################
@@ -2718,6 +3078,126 @@ def _qkv_cte_impl(
             sbm.close_scope()  # Deallocate all multi-buffered tensors.
             # End of i_buffer_s loop
         # End of batch loop
+
+    # Across-heads QK norm, after the S-block loop: one all-reduce of the accumulated sum(x**2) over
+    # the TP group, the reciprocal RMS per token, then the norm+RoPE apply pass over Q/K in HBM.
+    if sumsq_accum_sb is not None:
+        pmax = nl.tile_size.pmax
+        if across_heads_rg is not None:
+            ncc.all_reduce(dsts=[inv_rms_sb], srcs=[sumsq_accum_sb], op=nl.add, replica_group=across_heads_rg)
+        else:
+            nisa.tensor_copy(dst=inv_rms_sb, src=sumsq_accum_sb)
+
+        eps_sb = qk_norm_bufs.pre_rope_eps_sb if cfg.qk_norm_pre_rope is not None else qk_norm_bufs.post_rope_eps_sb
+        tp_size = len(cfg.replica_groups[0]) if cfg.replica_groups is not None else 1
+        nisa.activation(
+            dst=inv_rms_out_sb[0:pmax, 0:num_S_tiles_shard],
+            op=nl.rsqrt,
+            data=inv_rms_sb[0:pmax, 0:num_S_tiles_shard],
+            bias=_slice_activation_constant_bias(eps_sb, pmax),
+            scale=1.0 / (dims.num_q_heads * dims.d_head * tp_size),
+        )
+        if dims.num_kv_heads > 0:
+            nisa.activation(
+                dst=inv_rms_out_sb[0:pmax, num_S_tiles_shard : 2 * num_S_tiles_shard],
+                op=nl.rsqrt,
+                data=inv_rms_sb[0:pmax, num_S_tiles_shard : 2 * num_S_tiles_shard],
+                bias=_slice_activation_constant_bias(eps_sb, pmax),
+                scale=1.0 / (dims.num_kv_heads * dims.d_head * tp_size),
+            )
+
+        across_heads_cfg = (
+            cfg.qk_norm_pre_rope
+            if (cfg.qk_norm_pre_rope is not None and cfg.qk_norm_pre_rope.q_norm == NormType.RMS_NORM_ACROSS_HEADS)
+            else cfg.qk_norm_post_rope
+        )
+        q_gamma_seg_sb = None
+        k_gamma_seg_sb = None
+        if across_heads_cfg.q_gamma_norm_weights is not None:
+            q_gamma_seg_sb = sbm.alloc_stack((pmax, dims.q_dim), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=q_gamma_seg_sb[0:1, :], src=across_heads_cfg.q_gamma_norm_weights)
+            stream_shuffle_broadcast(q_gamma_seg_sb[0:1, :], q_gamma_seg_sb)
+        if across_heads_cfg.k_gamma_norm_weights is not None:
+            k_gamma_seg_sb = sbm.alloc_stack((pmax, dims.kv_dim), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=k_gamma_seg_sb[0:1, :], src=across_heads_cfg.k_gamma_norm_weights)
+            stream_shuffle_broadcast(k_gamma_seg_sb[0:1, :], k_gamma_seg_sb)
+
+        q_apply_sb = sbm.alloc_stack((pmax, dims.q_dim), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+        k_apply_sb = (
+            sbm.alloc_stack((pmax, dims.kv_dim), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+            if dims.num_kv_heads > 0
+            else None
+        )
+
+        d_head = dims.d_head
+        d_head_half = d_head // 2
+        is_nbsd = cfg.output_layout == QKVOutputLayout.NBSd
+        hbm_nbsd = output_hbm.flatten_dims(start_dim=0, end_dim=2) if is_nbsd else None
+        hbm_bsd = None if is_nbsd else output_hbm.flatten_dims(start_dim=0, end_dim=1)
+
+        cos_sb = sin_sb = rope_scratch_sb = None
+        cos_hbm_2d = sin_hbm_2d = None
+        if cfg.fused_rope:
+            cos_sb = sbm.alloc_stack((pmax, d_head), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+            sin_sb = sbm.alloc_stack((pmax, d_head // 2), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+            rope_scratch_sb = sbm.alloc_stack((pmax, dims.q_dim), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
+            cos_hbm_2d = cos_cache_hbm.flatten_dims(start_dim=0, end_dim=1)
+            sin_hbm_2d = sin_cache_hbm.flatten_dims(start_dim=0, end_dim=1)
+
+        for i_batch in range(dims.B):
+            for global_tile in range(num_S_tiles_shard):
+                s_offset = global_tile * pmax
+                s_tile_sz = min(pmax, S_shard - s_offset)
+                row0 = i_batch * dims.S + dims.S_shard_offset + s_offset
+                if cfg.fused_rope:
+                    nisa.dma_copy(
+                        dst=cos_sb[0:s_tile_sz, :],
+                        src=cos_hbm_2d.slice(0, row0, row0 + s_tile_sz),
+                        dge_mode=dge_mode.swdge,
+                    )
+                    nisa.dma_copy(
+                        dst=sin_sb[0:s_tile_sz, :],
+                        src=sin_hbm_2d.slice(0, row0, row0 + s_tile_sz).slice(1, 0, d_head // 2),
+                        dge_mode=dge_mode.swdge,
+                    )
+
+                # Match DistributedRMSNorm + apply_rotary_emb_wan numerics: normalize in FP32 and
+                # round to BF16 once, then apply RoPE to that rounded value.
+                q_inv_rms = inv_rms_out_sb[0:s_tile_sz, global_tile : global_tile + 1]
+                _rw_segment(
+                    q_apply_sb, dims.q_dim, 0, dims.num_q_heads, i_batch, s_offset, s_tile_sz, row0, False,
+                    is_nbsd, dims, hbm_nbsd, hbm_bsd, d_head,
+                )
+                _apply_inv_rms_gamma(q_apply_sb, s_tile_sz, dims.q_dim, q_inv_rms, q_gamma_seg_sb)
+                if cfg.fused_rope:
+                    _rope_segment(
+                        q_apply_sb, dims.num_q_heads, s_tile_sz, None, d_head, d_head_half, rope_scratch_sb, cos_sb,
+                        sin_sb,
+                    )
+                _rw_segment(
+                    q_apply_sb, dims.q_dim, 0, dims.num_q_heads, i_batch, s_offset, s_tile_sz, row0, True,
+                    is_nbsd, dims, hbm_nbsd, hbm_bsd, d_head,
+                )
+
+                if dims.num_kv_heads > 0:
+                    k_inv_rms = inv_rms_out_sb[
+                        0:s_tile_sz, num_S_tiles_shard + global_tile : num_S_tiles_shard + global_tile + 1
+                    ]
+                    _rw_segment(
+                        k_apply_sb, dims.kv_dim, dims.num_q_heads, dims.num_kv_heads, i_batch, s_offset, s_tile_sz,
+                        row0, False, is_nbsd, dims, hbm_nbsd, hbm_bsd, d_head,
+                    )
+                    _apply_inv_rms_gamma(k_apply_sb, s_tile_sz, dims.kv_dim, k_inv_rms, k_gamma_seg_sb)
+                    if cfg.fused_rope:
+                        _rope_segment(
+                            k_apply_sb, dims.num_kv_heads, s_tile_sz, None, d_head, d_head_half, rope_scratch_sb,
+                            cos_sb, sin_sb,
+                        )
+                    _rw_segment(
+                        k_apply_sb, dims.kv_dim, dims.num_q_heads, dims.num_kv_heads, i_batch, s_offset, s_tile_sz,
+                        row0, True, is_nbsd, dims, hbm_nbsd, hbm_bsd, d_head,
+                    )
+
     sbm.close_scope()
     return output_hbm
 
@@ -2749,6 +3229,7 @@ def _qkv_cte_mx_impl(
     k_scale_hbm: Optional[nl.NkiTensor] = None,
     v_scale_hbm: Optional[nl.NkiTensor] = None,
     slot_mapping_hbm: Optional[nl.NkiTensor] = None,
+    narrow_i_tiles: bool = False,
 ) -> nl.NkiTensor:
     """
     MX Quantization implementation of QKV CTE kernel.
@@ -2812,6 +3293,9 @@ def _qkv_cte_mx_impl(
             vLLM giving each token's destination slot in the paged cache. CP/DCP ownership
             (non-owned tokens clamped to the reserved null block) is handled caller-side in the
             slot_mapping values. Required when cfg.use_block_kv.
+        narrow_i_tiles (bool): ROW_MX only, set by qkv_cte when the full-width buffers cannot fit.
+            The chunk weight buffers and each output tile hold one I-group, and each I-group is
+            stored to the BSD output after its eviction, so the Step 6 store is skipped.
 
     Returns:
         nl.NkiTensor: Output tensor (same as output_hbm parameter)
@@ -2906,6 +3390,10 @@ def _qkv_cte_mx_impl(
     H = dims.H
     H_PACKED = H // 4  # MX packs 4 elements, so weight H dimension is H/4
     I = dims.I
+
+    # Before the planners, which read the across-heads QKNormConfig.
+    if _is_across_heads_norm(cfg):
+        _validate_across_heads_norm(cfg, dims)
 
     if dims.S_shard == 0:
         return output_hbm
@@ -3019,19 +3507,34 @@ def _qkv_cte_mx_impl(
         nisa.reciprocal(dst=v_inv_scale_sb, data=v_scale_sb)
 
     # Replace the manual multi-buffering calculation with:
-    s_multi_buffer_degree, projected_sbuf_taken_space = _multi_buffering_degree_for_seqlen_mx(
-        cfg=cfg, dims=dims, sbm=sbm
-    )
+    if narrow_i_tiles:
+        s_multi_buffer_degree, projected_sbuf_taken_space = _multi_buffering_degree_for_seqlen_mx_narrow(
+            cfg=cfg, dims=dims
+        )
+    else:
+        s_multi_buffer_degree, projected_sbuf_taken_space = _multi_buffering_degree_for_seqlen_mx(
+            cfg=cfg, dims=dims, sbm=sbm
+        )
 
     S_BLOCK_SIZE = s_multi_buffer_degree * min(S_shard, P_MAX)
     num_blocks_per_S_shard = math.ceil(S_shard / S_BLOCK_SIZE) if S_BLOCK_SIZE > 0 else 0
 
     # Weight prefetch decision
     use_weight_prefetch_mx = _use_weight_prefetch_mx(projected_sbuf_taken_space, cfg=cfg, dims=dims)
+    if narrow_i_tiles:
+        # _use_weight_prefetch_mx assumes that full prefetch frees full-width chunk buffers, which
+        # the narrow path does not have. Graduated prefetch keeps the chunk buffers, so it stays.
+        use_weight_prefetch_mx = False
     # Graduated prefetch: when full prefetch does not fit (e.g. fused across-heads norm+RoPE
     # working set present), keep the first _n_prefetch_mx H-tiles resident (loaded once) and
     # chunk-reload only the rest, instead of re-streaming every tile per S-block.
-    _n_prefetch_mx = _num_prefetch_tiles_mx(projected_sbuf_taken_space, cfg=cfg, dims=dims)
+    _n_prefetch_mx = _num_prefetch_tiles_mx(
+        projected_sbuf_taken_space,
+        cfg=cfg,
+        dims=dims,
+        # ROW_MX has no MX block scales (qkv_w_scale is None), so a resident tile is I x4 bytes only.
+        scale_bytes_per_col=0 if (narrow_i_tiles and qkv_w_scale is None) else None,
+    )
     use_graduated_prefetch_mx = (
         (not use_weight_prefetch_mx) and _is_row_mx and 0 < _n_prefetch_mx < H_128_tiles
     )
@@ -3051,6 +3554,13 @@ def _qkv_cte_mx_impl(
             stream_shuffle_broadcast(row_mx_w_channel_scale_sb, row_mx_w_channel_scale_sb)
         else:
             nisa.dma_copy(dst=row_mx_w_channel_scale_sb, src=row_mx_w_channel_scale)
+
+    # Narrow I-tiles: the chunk weight buffers and each output tile hold one I-group, from column 0.
+    # Every S-block uses the I-group width of a full S-block, so this one width fits all I-groups.
+    i_buf_width = I
+    if narrow_i_tiles:
+        narrow_banks_per_group = min(dims.num_512_tiles_per_I, NUM_HW_PSUM_BANKS // s_multi_buffer_degree)
+        i_buf_width = min(I, narrow_banks_per_group * F_MAX)
 
     if use_weight_prefetch_mx:
         num_weight_load_blocks_mx = H_128_tiles
@@ -3153,9 +3663,9 @@ def _qkv_cte_mx_impl(
 
         for _ in range(NUM_MX_WEIGHT_BUFFERS):
             if qkv_w_scale is not None:
-                weight_scale_sb.append(sbm.alloc_stack((P_MAX, 1, I), dtype=nl.uint8, buffer=nl.sbuf))
+                weight_scale_sb.append(sbm.alloc_stack((P_MAX, 1, i_buf_width), dtype=nl.uint8, buffer=nl.sbuf))
             weights_sb.append(
-                sbm.alloc_stack((P_MAX, 1, I * 4), dtype=_hbm_weight_dtype, align=4, buffer=nl.sbuf)
+                sbm.alloc_stack((P_MAX, 1, i_buf_width * 4), dtype=_hbm_weight_dtype, align=4, buffer=nl.sbuf)
             )
     else:
         # Chunked loading: allocate smaller buffers in HBM fp8 dtype for
@@ -3168,10 +3678,10 @@ def _qkv_cte_mx_impl(
         weights_sb = []
         for _ in range(NUM_MX_WEIGHT_BUFFERS):
             if qkv_w_scale is not None:
-                weight_scale_sb.append(sbm.alloc_stack((P_MAX, h_tiles_per_block, I), dtype=nl.uint8, buffer=nl.sbuf))
+                weight_scale_sb.append(sbm.alloc_stack((P_MAX, h_tiles_per_block, i_buf_width), dtype=nl.uint8, buffer=nl.sbuf))
             weights_sb.append(
                 sbm.alloc_stack(
-                    (P_MAX, h_tiles_per_block, I * 4),
+                    (P_MAX, h_tiles_per_block, i_buf_width * 4),
                     dtype=_hbm_weight_dtype,
                     align=4,
                     buffer=nl.sbuf,
@@ -3217,25 +3727,30 @@ def _qkv_cte_mx_impl(
     sumsq_accum_sb = None
     sumsq_scratch_sb = None
     inv_rms_sb = None
+    inv_rms_out_sb = None
     across_heads_rg = None
     num_S_tiles_shard = 0
     if _is_across_heads_norm(cfg):
-        kernel_assert(
-            cfg.output_layout in (QKVOutputLayout.BSD, QKVOutputLayout.NBSd) and not cfg.use_kv_cache,
-            "[QKV CTE Kernel] RMS_NORM_ACROSS_HEADS currently supports BSD/NBSd output without KV cache.",
-        )
         num_S_tiles_shard = math.ceil(S_shard / P_MAX)
         # The SBUF all-reduce faults on a too-small free dim (runtime get_tensor_mr_size assert);
         # pad the buffer width to a safe minimum. Only the first 2*num_tiles columns are read;
         # the padding is memset to 0 (all-reduces to 0, rsqrt(eps) finite, never applied).
-        _AR_MIN_FREE = 512
         ar_free = max(2 * num_S_tiles_shard, _AR_MIN_FREE)
         sumsq_accum_sb = sbm.alloc_stack((P_MAX, ar_free), dtype=nl.float32, buffer=nl.sbuf)
         # Zero so unused rows of a partial last tile (and the padding) stay 0.
         nisa.memset(dst=sumsq_accum_sb, value=0)
         inv_rms_sb = sbm.alloc_stack((P_MAX, ar_free), dtype=nl.float32, buffer=nl.sbuf)
+        # The reciprocal RMS goes to its own buffer, never over the all-reduce destination: a TP peer can
+        # still be reading this rank's inv_rms_sb to finish its own all-reduce after ours has completed
+        # locally, and an in-place rsqrt then hands it already-normalized values (Wan2.2 1080p TP4 x CP8:
+        # Q/K of whole token rows scaled ~117x on a few percent of runs).
+        inv_rms_out_sb = sbm.alloc_stack((P_MAX, ar_free), dtype=nl.float32, buffer=nl.sbuf)
         # Scratch holds the element-wise squares for activation_reduce (Q segment is the widest).
-        sumsq_scratch_sb = sbm.alloc_stack((P_MAX, dims.q_dim), dtype=nl.float32, buffer=nl.sbuf)
+        # Narrow I-tiles reduce one I-group at a time, so the scratch is one I-group wide.
+        sumsq_scratch_sb = sbm.alloc_stack((P_MAX, i_buf_width if narrow_i_tiles else dims.q_dim), dtype=nl.float32, buffer=nl.sbuf)
+        if narrow_i_tiles:
+            # One column per S tile: the sum(x**2) of one I-group, before it is added to sumsq_accum_sb.
+            narrow_sumsq_part_sb = sbm.alloc_stack((P_MAX, s_multi_buffer_degree), dtype=nl.float32, buffer=nl.sbuf)
         # TP replica group for the in-kernel all-reduce; None -> single-rank (local == global).
         # replica_groups is a tuple-of-tuples at the @nki.jit boundary (lists are rejected as
         # shape params); ReplicaGroup expects list-of-lists, so convert with an explicit loop
@@ -3541,7 +4056,7 @@ def _qkv_cte_mx_impl(
             num_output_s_tiles = max(1, num_S_tiles_in_block // 4) if cfg.is_input_swizzled else num_S_tiles_in_block
             output_sb = []
             for _ in range(num_output_s_tiles):
-                output_sb.append(sbm.alloc_stack((P_MAX, I), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf))
+                output_sb.append(sbm.alloc_stack((P_MAX, i_buf_width), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf))
 
             # I-group tiling: the NUM_HW_PSUM_BANKS 512-wide banks are shared by the
             # num_output_s_tiles S tiles live at once, so the output width is processed in groups of
@@ -3554,6 +4069,9 @@ def _qkv_cte_mx_impl(
             # exactly that assumption): the activation transpose runs in the first group only, and
             # each group's weight reload fetches just its own columns of I.
             banks_per_group = min(dims.num_512_tiles_per_I, NUM_HW_PSUM_BANKS // num_output_s_tiles)
+            if narrow_i_tiles:
+                # The buffers are i_buf_width wide, so keep the I-group of a full S-block here too.
+                banks_per_group = narrow_banks_per_group
             num_i_groups = math.ceil(dims.num_512_tiles_per_I / banks_per_group)
 
             qkv_MM_num_psum_banks_needed = banks_per_group * num_output_s_tiles
@@ -3600,12 +4118,16 @@ def _qkv_cte_mx_impl(
                         h_idx_in_buf = 0
                         _reload_chunk = True
                     h_packed_current_tile = min(P_MAX, H_PACKED - i_weight_block * P_MAX)
+                    # Narrow I-tiles: a chunk buffer holds only this I-group, from column 0. Resident
+                    # buffers (graduated prefetch) keep absolute columns.
+                    _w_col_base = group_i_offset if (narrow_i_tiles and _reload_chunk) else 0
 
                     if _reload_chunk:
                         # Load this chunk: weights and scales for H_128_tile = i_weight_block,
                         # restricted to this I-group's columns. Destination offsets stay absolute in
                         # I (the buffers are full-I-width), so the matmul's k_tile_I indexing is
-                        # unchanged and only the live column window is written.
+                        # unchanged and only the live column window is written. Narrow I-tiles
+                        # shift both by _w_col_base.
                         h_tile_idx = i_weight_block
                         h_tile_sz = min(P_MAX, H_PACKED - h_tile_idx * P_MAX)
                         num_quads_current_tile = h_packed_current_tile // 32
@@ -3615,7 +4137,7 @@ def _qkv_cte_mx_impl(
                                 hbm_row_offset = (h_tile_idx * 16 + quad_idx * SCALE_P_PER_QUAD) * I
                                 nisa.dma_copy(
                                     dst=weight_scale_sb[buf_idx][
-                                        nl.ds(quad_idx * 32, SCALE_P_PER_QUAD), 0, nl.ds(group_i_offset, group_i_sz)
+                                        nl.ds(quad_idx * 32, SCALE_P_PER_QUAD), 0, nl.ds(group_i_offset - _w_col_base, group_i_sz)
                                     ],
                                     src=qkv_w_scale.view(nl.uint8)
                                     .slice(0, hbm_row_offset // I, hbm_row_offset // I + SCALE_P_PER_QUAD)
@@ -3628,7 +4150,7 @@ def _qkv_cte_mx_impl(
                         # to x4 after load for nc_matmul_mx.
                         weights_sb_fp8 = weights_sb[buf_idx].view(_hbm_weight_dtype)
                         nisa.dma_copy(
-                            dst=weights_sb_fp8[0:h_tile_sz, 0, nl.ds(group_i_offset * 4, group_i_sz * 4)],
+                            dst=weights_sb_fp8[0:h_tile_sz, 0, nl.ds((group_i_offset - _w_col_base) * 4, group_i_sz * 4)],
                             src=fused_qkv_weights_hbm.flatten_dims(start_dim=1, end_dim=2)
                             .slice(0, h_tile_idx * P_MAX, h_tile_idx * P_MAX + h_tile_sz)
                             .slice(1, group_i_offset * 4, (group_i_offset + group_i_sz) * 4),
@@ -3731,7 +4253,7 @@ def _qkv_cte_mx_impl(
                                     mov_scale = weight_scale_sb[buf_idx][
                                         nl.ds(partition_start, partition_size),
                                         h_idx_in_buf,
-                                        nl.ds(k_tile_I * F_MAX, i_tile_sz),
+                                        nl.ds(k_tile_I * F_MAX - _w_col_base, i_tile_sz),
                                     ]
 
                                 nisa.nc_matmul_mx(
@@ -3744,7 +4266,7 @@ def _qkv_cte_mx_impl(
                                     moving=weights_sb[buf_idx][
                                         nl.ds(partition_start, partition_size),
                                         h_idx_in_buf,
-                                        nl.ds(k_tile_I * F_MAX, i_tile_sz),
+                                        nl.ds(k_tile_I * F_MAX - _w_col_base, i_tile_sz),
                                     ],
                                     stationary_scale=stat_scale,
                                     moving_scale=mov_scale,
@@ -3776,11 +4298,12 @@ def _qkv_cte_mx_impl(
                             i_tile_S * banks_per_group : i_tile_S * banks_per_group + banks_this_group
                         ],
                         k_tile_I_start=k_tile_I_start,
+                        dst_col_base=group_i_offset if narrow_i_tiles else 0,
                     )
 
                     # DistributedRMSNorm: accumulate this tile's per-token across-heads sum(x**2)
                     # for Q and K into the shard-resident buffer (un-normalized Q/K in output_sb).
-                    if sumsq_accum_sb is not None and i_group == num_i_groups - 1:
+                    if sumsq_accum_sb is not None and i_group == num_i_groups - 1 and not narrow_i_tiles:
                         _gt = i_block_S * (S_BLOCK_SIZE // P_MAX) + i_tile_S
                         nisa.activation_reduce(
                             sumsq_scratch_sb[0:s_tile_sz, 0 : dims.q_dim],
@@ -3800,8 +4323,37 @@ def _qkv_cte_mx_impl(
                                 reduce_res=sumsq_accum_sb[0:s_tile_sz, num_S_tiles_shard + _gt : num_S_tiles_shard + _gt + 1],
                             )
 
+                    # Narrow I-tiles: output_sb holds only this I-group. Add its Q and K columns to the
+                    # across-heads sum(x**2), then store it to its columns of the BSD output before
+                    # the next I-group writes output_sb again.
+                    if narrow_i_tiles:
+                        if sumsq_accum_sb is not None:
+                            _gt = i_block_S * (S_BLOCK_SIZE // P_MAX) + i_tile_S
+                            _accumulate_i_group_squared_sum(
+                                output_sb[i_tile_S], s_tile_sz, group_i_offset, group_i_sz, 0, dims.q_dim,
+                                sumsq_accum_sb[0:s_tile_sz, _gt : _gt + 1],
+                                narrow_sumsq_part_sb[0:s_tile_sz, i_tile_S : i_tile_S + 1], sumsq_scratch_sb,
+                            )
+                            if dims.num_kv_heads > 0:
+                                _accumulate_i_group_squared_sum(
+                                    output_sb[i_tile_S], s_tile_sz, group_i_offset, group_i_sz,
+                                    dims.q_dim, dims.q_dim + dims.kv_dim,
+                                    sumsq_accum_sb[0:s_tile_sz, num_S_tiles_shard + _gt : num_S_tiles_shard + _gt + 1],
+                                    narrow_sumsq_part_sb[0:s_tile_sz, i_tile_S : i_tile_S + 1], sumsq_scratch_sb,
+                                )
+                        _row0 = i_batch * dims.S + dims.S_shard_offset + s_tile_local_offset
+                        nisa.dma_copy(
+                            dst=output_hbm.flatten_dims(start_dim=0, end_dim=1)
+                            .slice(0, _row0, _row0 + s_tile_sz)
+                            .slice(1, group_i_offset, group_i_offset + group_i_sz),
+                            src=output_sb[i_tile_S][0:s_tile_sz, 0:group_i_sz],
+                            dge_mode=dge_mode.hwdge,
+                        )
+
             # Step 6: Store output to HBM
-            if cfg.use_kv_cache and cfg.output_layout == QKVOutputLayout.BSD:
+            if narrow_i_tiles:
+                pass  # Each I-group was stored after its eviction (Step 5).
+            elif cfg.use_kv_cache and cfg.output_layout == QKVOutputLayout.BSD:
                 # Store Q output (skip when q_dim == 0, i.e. KV-only projection).
                 if dims.q_dim > 0:
                     for i_tile_S in range(num_output_s_tiles):
@@ -3879,7 +4431,7 @@ def _qkv_cte_mx_impl(
         _tp = len(cfg.replica_groups[0]) if cfg.replica_groups is not None else 1
         # Q block (cols [0:num_tiles]): denominator = n_q_heads * d_head * tp
         nisa.activation(
-            dst=inv_rms_sb[0:P_MAX, 0:num_S_tiles_shard],
+            dst=inv_rms_out_sb[0:P_MAX, 0:num_S_tiles_shard],
             op=nl.rsqrt,
             data=inv_rms_sb[0:P_MAX, 0:num_S_tiles_shard],
             bias=_slice_activation_constant_bias(_eps_sb, P_MAX),
@@ -3890,7 +4442,7 @@ def _qkv_cte_mx_impl(
         # single-projection Q/K calls — so the K denominator never divides by zero.
         if dims.num_kv_heads > 0:
             nisa.activation(
-                dst=inv_rms_sb[0:P_MAX, num_S_tiles_shard : 2 * num_S_tiles_shard],
+                dst=inv_rms_out_sb[0:P_MAX, num_S_tiles_shard : 2 * num_S_tiles_shard],
                 op=nl.rsqrt,
                 data=inv_rms_sb[0:P_MAX, num_S_tiles_shard : 2 * num_S_tiles_shard],
                 bias=_slice_activation_constant_bias(_eps_sb, P_MAX),
@@ -3965,7 +4517,7 @@ def _qkv_cte_mx_impl(
                 # Q segment (head_base=0): read -> norm -> RoPE -> write. For fused RoPE the
                 # per-token inv_rms is folded into the RoPE multiplies, so only gamma is applied
                 # here; otherwise apply the full inv_rms*gamma norm.
-                q_inv_rms = inv_rms_sb[0:s_tile_sz, gt : gt + 1]
+                q_inv_rms = inv_rms_out_sb[0:s_tile_sz, gt : gt + 1]
                 _rw_segment(q_apply_sb, dims.q_dim, 0, dims.num_q_heads, i_batch, s_off, s_tile_sz, row0, False, is_nbsd, dims, hbm_nbsd, hbm_bsd, d_head)
                 if cfg.fused_rope:
                     _apply_gamma_segment(q_apply_sb, s_tile_sz, dims.q_dim, q_gamma_seg_sb)
@@ -3976,7 +4528,7 @@ def _qkv_cte_mx_impl(
                 # K segment (head_base=num_q_heads): inv_rms column num_tiles+gt. Skipped when there
                 # is no K segment (num_kv_heads == 0): the whole projection is normed as Q above.
                 if dims.num_kv_heads > 0:
-                    k_inv_rms = inv_rms_sb[0:s_tile_sz, num_S_tiles_shard + gt : num_S_tiles_shard + gt + 1]
+                    k_inv_rms = inv_rms_out_sb[0:s_tile_sz, num_S_tiles_shard + gt : num_S_tiles_shard + gt + 1]
                     _rw_segment(
                         k_apply_sb, dims.kv_dim, dims.num_q_heads, dims.num_kv_heads, i_batch, s_off, s_tile_sz, row0, False, is_nbsd, dims, hbm_nbsd, hbm_bsd, d_head
                     )
@@ -4066,6 +4618,77 @@ def _is_across_heads_norm(cfg: QKV_CTE_Config) -> bool:
     return False
 
 
+def _validate_across_heads_norm(cfg: QKV_CTE_Config, dims: QKV_CTE_Dims) -> None:
+    """Reject the across-heads QK norm configs that the MX and BF16 impls do not compute correctly.
+
+    With the across-heads norm, the eviction skips every per-head norm. The apply pass (Step 10c of
+    _qkv_cte_mx_impl, and its copy after the S-block loop of _qkv_cte_impl) applies one
+    QKNormConfig, normalizes K whenever num_kv_heads > 0, reads one sum(x**2) column per S tile for
+    all batches, and with fused RoPE applies gamma before RoPE. Without these asserts, each of
+    these configs gives a wrong output and no error.
+    """
+    across = NormType.RMS_NORM_ACROSS_HEADS
+    pre = cfg.qk_norm_pre_rope
+    post = cfg.qk_norm_post_rope
+    kernel_assert(
+        cfg.output_layout in (QKVOutputLayout.BSD, QKVOutputLayout.NBSd) and not cfg.use_kv_cache,
+        "[QKV CTE Kernel] RMS_NORM_ACROSS_HEADS currently supports BSD/NBSd output without KV cache.",
+    )
+    qk = pre if pre is not None else post
+    kernel_assert(
+        (pre is None or post is None)
+        and qk.q_norm == across
+        and (qk.k_norm == across or (qk.k_norm is None and dims.num_kv_heads == 0)),
+        "[QKV CTE Kernel] RMS_NORM_ACROSS_HEADS must be set on both Q and K (K may be None when"
+        " num_kv_heads == 0), in only one of qk_norm_pre_rope / qk_norm_post_rope, got"
+        f" qk_norm_pre_rope q_norm={pre.q_norm if pre is not None else None},"
+        f" k_norm={pre.k_norm if pre is not None else None},"
+        f" qk_norm_post_rope q_norm={post.q_norm if post is not None else None},"
+        f" k_norm={post.k_norm if post is not None else None}, num_kv_heads={dims.num_kv_heads}.",
+    )
+    kernel_assert(
+        dims.B == 1,
+        "[QKV CTE Kernel] RMS_NORM_ACROSS_HEADS supports only one batch after the BxS reshape (its"
+        f" sum(x**2) buffer has no batch index), got B={dims.B}.",
+    )
+    kernel_assert(
+        not (cfg.fused_rope and post is not None),
+        "[QKV CTE Kernel] RMS_NORM_ACROSS_HEADS with fused_rope supports only qk_norm_pre_rope (the"
+        " apply pass multiplies by gamma before RoPE), got qk_norm_post_rope with fused_rope=True.",
+    )
+
+
+def _accumulate_i_group_squared_sum(
+    group_sb, s_tile_sz, group_i_offset, group_i_sz, seg_start, seg_end, accum_col, part_col, scratch_sb
+):
+    """Narrow I-tiles: add sum(x**2) over the columns of one Q/K segment in this I-group to accum_col.
+
+    Args:
+        group_sb: [P_MAX, >= group_i_sz] SBUF tile that holds absolute columns
+            [group_i_offset, group_i_offset + group_i_sz) from column 0.
+        s_tile_sz: active rows (tokens) in this tile.
+        group_i_offset, group_i_sz: the I-group's first absolute column and its width.
+        seg_start, seg_end: the segment's absolute columns [seg_start, seg_end).
+        accum_col: [s_tile_sz, 1] float32 sum for these tokens. The segment's first I-group writes it,
+            and each later I-group adds to it.
+        part_col: [s_tile_sz, 1] float32 scratch for the partial sum of a later I-group.
+        scratch_sb: [P_MAX, >= group_i_sz] float32 scratch for the element-wise squares.
+    """
+    lo = max(seg_start, group_i_offset)
+    hi = min(seg_end, group_i_offset + group_i_sz)
+    if lo < hi:
+        first_group = lo == seg_start
+        nisa.activation_reduce(
+            scratch_sb[0:s_tile_sz, 0 : hi - lo],
+            op=nl.square,
+            data=group_sb[0:s_tile_sz, lo - group_i_offset : hi - group_i_offset],
+            reduce_op=nl.add,
+            reduce_res=accum_col if first_group else part_col,
+        )
+        if not first_group:
+            nisa.tensor_tensor(dst=accum_col, data1=accum_col, data2=part_col, op=nl.add)
+
+
 def _apply_gamma_segment(seg_sb, s_tile_sz, seg_dim, gamma_sb):
     """Per-channel gamma multiply over the whole segment (one op for all heads). inv_rms is NOT
     applied here for the fused-RoPE path; it is folded into the RoPE multiplies (see _rope_segment).
@@ -4088,7 +4711,11 @@ def _rope_segment(seg_sb, n_heads, s_tile_sz, inv_rms_col, d_head, d_head_half, 
     This replaces ~4*n_heads narrow [d/2]/[d] ops with 4 wide [n*d] ops, cutting the fixed
     per-instruction Vector overhead that dominated the per-head version. rope_scratch_sb holds the
     sin terms; no per-head X->scratch copy is needed. Module-level to avoid inner-function direct
-    calls older neuronx-cc frontends reject."""
+    calls older neuronx-cc frontends reject.
+
+    With inv_rms_col=None the segment is already normalized (the BF16 path applies
+    _apply_inv_rms_gamma first, so the norm is rounded to BF16 at the same point as
+    DistributedRMSNorm followed by apply_rotary_emb_wan), and out = x*cos + [-x_hi, x_lo]*sin."""
     seg_dim = n_heads * d_head
     seg3 = seg_sb[0:s_tile_sz, 0:seg_dim].reshape_dim(1, (n_heads, d_head))  # [s, n, d]
     x_lo = seg3.slice(2, 0, d_head_half)  # [s, n, d/2]
@@ -4104,14 +4731,19 @@ def _rope_segment(seg_sb, n_heads, s_tile_sz, inv_rms_col, d_head, d_head_half, 
         dst=scr_lo, data=x_hi, op0=nl.multiply, operand0=-1.0, op1=nl.multiply, operand1=sin_b
     )
     nisa.tensor_tensor(dst=scr_hi, data1=x_lo, data2=sin_b, op=nl.multiply)
-    # cos term: seg = x * inv_rms * cos
-    nisa.scalar_tensor_tensor(
-        dst=seg3, data=seg3, op0=nl.multiply, operand0=inv_rms_col, op1=nl.multiply, operand1=cos_b
-    )
-    # combine: seg = scr * inv_rms + seg
-    nisa.scalar_tensor_tensor(
-        dst=seg3, data=scr3, op0=nl.multiply, operand0=inv_rms_col, op1=nl.add, operand1=seg3
-    )
+    if inv_rms_col is None:
+        # cos term, then combine: seg = x * cos + scr
+        nisa.tensor_tensor(dst=seg3, data1=seg3, data2=cos_b, op=nl.multiply)
+        nisa.tensor_tensor(dst=seg3, data1=scr3, data2=seg3, op=nl.add)
+    else:
+        # cos term: seg = x * inv_rms * cos
+        nisa.scalar_tensor_tensor(
+            dst=seg3, data=seg3, op0=nl.multiply, operand0=inv_rms_col, op1=nl.multiply, operand1=cos_b
+        )
+        # combine: seg = scr * inv_rms + seg
+        nisa.scalar_tensor_tensor(
+            dst=seg3, data=scr3, op0=nl.multiply, operand0=inv_rms_col, op1=nl.add, operand1=seg3
+        )
 
 
 def _rw_segment(
@@ -4196,6 +4828,9 @@ def _evict_psum_to_sbuf(
     # absolute index of its first 512-wide I-tile. Defaults to this S tile's full-width bank run.
     psum_banks_this_group: Optional[list] = None,
     k_tile_I_start: int = 0,
+    # Narrow I-tiles (ROW_MX only): output_sb holds one I-group, and absolute column dst_col_base is
+    # its column 0.
+    dst_col_base: int = 0,
 ) -> None:
     """Evict PSUM matmul results to SBUF, applying optional post-matmul operations.
 
@@ -4275,6 +4910,7 @@ def _evict_psum_to_sbuf(
             row_mx_w_channel_scale_sb=row_mx_w_channel_scale_sb,
             I=I,
             k_tile_I_start=k_tile_I_start,
+            dst_col_base=dst_col_base,
         )
     else:
         _evict_psum_to_sbuf_bulk(
@@ -4335,6 +4971,7 @@ def _evict_psum_to_sbuf_bulk_row_mx(
     row_mx_w_channel_scale_sb: nl.NkiTensor,
     I: int,
     k_tile_I_start: int,
+    dst_col_base: int = 0,
 ) -> None:
     """ROW_MX PSUM eviction: apply two-scale dequant (± bias) across this I-group's banks.
 
@@ -4347,6 +4984,7 @@ def _evict_psum_to_sbuf_bulk_row_mx(
         row_mx_w_channel_scale_sb (nl.NkiTensor): [P_MAX, I] per-channel weight scale.
         I (int): Total output dimension (Q+K+V heads * d_head).
         k_tile_I_start (int): Absolute index of this group's first 512-wide I-tile.
+        dst_col_base (int): Absolute column of output_sb column 0 (non-zero for narrow I-tiles).
     """
     F_MAX = 512
     for k_local in nl.affine_range(len(psum_banks)):
@@ -4354,7 +4992,7 @@ def _evict_psum_to_sbuf_bulk_row_mx(
         num_i = min(F_MAX, I - k_tile_I * F_MAX)
         bank_start = k_tile_I * F_MAX
         _dequant_row_mx(
-            dst=output_sb[0:s_tile_sz, nl.ds(bank_start, num_i)],
+            dst=output_sb[0:s_tile_sz, nl.ds(bank_start - dst_col_base, num_i)],
             psum_src=psum_banks[k_local][0:s_tile_sz, 0:num_i],
             row_scale=row_mx_input_scale[0:s_tile_sz, 0:1],
             channel_scale=row_mx_w_channel_scale_sb[0:s_tile_sz, nl.ds(bank_start, num_i)],
@@ -4853,6 +5491,92 @@ def _load_norm_weights_mx(
     return gamma_sb
 
 
+def _bf16_across_heads_schedule(cfg: QKV_CTE_Config, dims: QKV_CTE_Dims) -> Tuple[int, int, int]:
+    """Schedule of the I-group tiled BF16 path (across-heads QK norm): degree, resident tiles, SBUF.
+
+    The generic BF16 planner (_multi_buffering_degree_for_seqlen) keeps every 512-wide output tile
+    of an S tile in its own PSUM bank, so at Wan TP4 (I = 3840, 8 banks) the degree is 1 and the
+    whole weight matrix is re-streamed from HBM every 128 tokens. With I-group tiling the degree is
+    bounded by SBUF and by NUM_HW_PSUM_BANKS only; the I-groups get narrower as it grows.
+
+    Weight traffic per call is (number of S-blocks) x (streamed weight tiles), so the planner:
+      1. takes the largest degree whose working set fits with only the streamed chunk buffers,
+      2. then keeps as many leading 128-row weight tiles resident (graduated prefetch) as the
+         remaining SBUF allows; they are loaded once per call instead of once per S-block.
+
+    Counted per partition (every buffer the across-heads BF16 path allocates):
+      - whole call: zero_bias/eps scalars, bias [P, I], QK-norm scalars, sum(x**2) accumulator,
+        all-reduce destination and reciprocal RMS [P, ar_free] float32, square scratch [P, q_dim]
+        float32, the resident weight tiles [P, n, I],
+      - per S-block: NUM_BF16_WEIGHT_CHUNK_BUFFERS chunks [P, I-group] and, per S tile, the
+        transposed input [P, H] and output tile [P, I],
+      - after the S-block loop, in place of the per-S-block buffers: the apply pass (segment gammas,
+        Q/K apply tiles, cos/sin and the RoPE scratch).
+
+    Returns:
+        (degree, n_resident_h_tiles, projected_sbuf_bytes_per_partition)
+    """
+    P_MAX = nl.tile_size.pmax
+    F_MAX = 512
+    mm_bytes = sizeinbytes(cfg.compute_mm_dtype)
+    w_bytes = sizeinbytes(cfg.weights_dtype)
+    f32_bytes = sizeinbytes(nl.float32)
+    scalar_bias = _scalar_activation_bias_supported()
+    # Each per-S-tile input_sb aligns to 32 B (DMA transpose); the other buffers to at most 4 B.
+    ALIGN_SLACK_PER_S_TILE = 32
+    ALIGN_SLACK = 64
+
+    fixed = mm_bytes  # zero_bias_sb
+    if not scalar_bias:
+        fixed += mm_bytes  # norm_eps_sb
+    if cfg.add_bias:
+        fixed += dims.I * mm_bytes  # bias_sb
+    fixed += 4 * f32_bytes  # QKNormBuffers.scratch_sb (3) + zero_bias_sb
+    for qk_norm in (cfg.qk_norm_pre_rope, cfg.qk_norm_post_rope):
+        if qk_norm is not None and not scalar_bias:
+            fixed += f32_bytes  # eps
+    ar_free = max(2 * div_ceil(dims.S_shard, P_MAX), _AR_MIN_FREE)
+    fixed += 3 * ar_free * f32_bytes  # sumsq_accum_sb, inv_rms_sb, inv_rms_out_sb
+    fixed += dims.q_dim * f32_bytes  # sumsq_scratch_sb
+
+    per_s_tile = dims.H * mm_bytes + dims.I * mm_bytes  # input_sb + output_sb
+
+    post_loop = (dims.q_dim + dims.kv_dim) * mm_bytes  # q/k_apply_sb
+    ah_cfg = cfg.qk_norm_pre_rope if cfg.qk_norm_pre_rope is not None else cfg.qk_norm_post_rope
+    if ah_cfg.q_gamma_norm_weights is not None:
+        post_loop += dims.q_dim * mm_bytes  # q_gamma_seg_sb
+    if ah_cfg.k_gamma_norm_weights is not None:
+        post_loop += dims.kv_dim * mm_bytes  # k_gamma_seg_sb
+    if cfg.fused_rope:
+        post_loop += (dims.d_head + dims.d_head // 2 + dims.q_dim) * mm_bytes  # cos, sin, RoPE scratch
+
+    max_degree = min(div_ceil(dims.S_shard, P_MAX), NUM_HW_PSUM_BANKS)
+
+    budget = cfg.total_available_sbuf_space_to_this_kernel
+    best_degree = 0
+    best_space = 0
+    space_at_degree_1 = 0
+    for degree in range(1, max_degree + 1):
+        group_width = min(dims.I, F_MAX * min(dims.num_512_tiles_per_I, NUM_HW_PSUM_BANKS // degree))
+        space = fixed + ALIGN_SLACK_PER_S_TILE * degree + ALIGN_SLACK
+        space += max(NUM_BF16_WEIGHT_CHUNK_BUFFERS * group_width * w_bytes + degree * per_s_tile, post_loop)
+        if degree == 1:
+            space_at_degree_1 = space
+        if space <= budget:
+            best_degree = degree
+            best_space = space
+    kernel_assert(
+        best_degree > 0,
+        f"[QKV CTE Kernel] The across-heads BF16 QKV path does not fit in SBUF (H = {dims.H}, I = {dims.I}):"
+        f" it needs {space_at_degree_1} B per partition at multi-buffering degree 1, and {budget} B are"
+        " available.",
+    )
+
+    resident_tile_bytes = dims.I * w_bytes
+    n_resident = min(dims.num_128_tiles_per_H, (budget - best_space) // resident_tile_bytes)
+    return best_degree, n_resident, best_space + n_resident * resident_tile_bytes
+
+
 def _multi_buffering_degree_for_seqlen(
     cfg: QKV_CTE_Config, dims: QKV_CTE_Dims, sbm: SbufManager, qkv_in_scale: Optional[nl.NkiTensor] = None
 ) -> Tuple[int, int]:
@@ -5168,6 +5892,104 @@ def _multi_buffering_degree_for_seqlen_mx(cfg: QKV_CTE_Config, dims: QKV_CTE_Dim
     return s_multi_buffer_degree, projected_space
 
 
+def _multi_buffering_degree_for_seqlen_mx_narrow(cfg: QKV_CTE_Config, dims: QKV_CTE_Dims) -> Tuple[int, int]:
+    """Multi-buffering degree of the narrow I-tile ROW_MX path, and its SBUF peak per partition.
+
+    The narrow path (see qkv_cte) holds the chunk weight buffers and each output tile one I-group
+    wide. An I-group is 512 * min(ceil(I / 512), NUM_HW_PSUM_BANKS // degree) columns, so it gets
+    narrower as the degree increases. This function calculates the peak for each degree and returns
+    the highest degree that fits.
+
+    The full-width planner (_multi_buffering_degree_for_seqlen_mx) does not count some buffers and
+    relies on the excess of its full-I chunk term. That term is not there in the narrow path, so this
+    function counts every buffer that the narrow path allocates (except the graduated-prefetch
+    resident weight tiles, which _num_prefetch_tiles_mx fits into the space left) for the configs that
+    _validate_row_mx_narrow_i_tiles accepts:
+      - for the whole call: bias [P, I], channel scale [P, I] float32, neutral MX scale, QK-norm
+        scalars, and for the across-heads norm the sum(x**2) and inv_rms buffers and the partial
+        sum(x**2) [P, degree],
+      - one I-group wide: the NUM_MX_WEIGHT_BUFFERS chunk buffers and the sum(x**2) scratch,
+      - per S tile: hidden_qtz, row scale, RoPE buffers and output tile (one I-group wide),
+      - after the S-block loop, in place of the per-S-tile buffers: the across-heads apply buffers.
+    """
+    P_MAX = nl.tile_size.pmax
+    F_MAX = 512
+    H_128_tiles = div_ceil(dims.H, P_MAX * 4)
+    mm_bytes = sizeinbytes(cfg.compute_mm_dtype)
+    f32_bytes = sizeinbytes(nl.float32)
+    x4_bytes = sizeinbytes(nl.float8_e4m3fn_x4)
+    scalar_bias = _scalar_activation_bias_supported()
+    across = NormType.RMS_NORM_ACROSS_HEADS
+    is_across = _is_across_heads_norm(cfg)
+    pre = cfg.qk_norm_pre_rope
+    has_qk_norm = pre is not None or cfg.qk_norm_post_rope is not None
+    # hidden_qtz_sb aligns to 32 B and the other buffers to at most 4 B.
+    ALIGN_SLACK = 64
+
+    fixed = mm_bytes  # zero_bias_sb
+    if not scalar_bias:
+        fixed += mm_bytes  # norm_eps_sb
+    if cfg.add_bias:
+        fixed += dims.I * mm_bytes  # bias_sb
+    fixed += F_MAX * sizeinbytes(nl.uint8)  # neutral_scale_sb
+    fixed += dims.I * f32_bytes  # row_mx_w_channel_scale_sb
+    if has_qk_norm:
+        fixed += 4 * f32_bytes  # QKNormBuffers.scratch_sb (3) + zero_bias_sb
+        for qk_norm in (pre, cfg.qk_norm_post_rope):
+            if qk_norm is not None:
+                if not scalar_bias:
+                    fixed += f32_bytes  # eps
+                if qk_norm.q_gamma_norm_weights is not None and qk_norm.q_norm != across:
+                    fixed += dims.d_head * mm_bytes
+                if qk_norm.k_gamma_norm_weights is not None and qk_norm.k_norm != across:
+                    fixed += dims.d_head * mm_bytes
+
+    per_s_tile = H_128_tiles * P_MAX * x4_bytes + f32_bytes  # hidden_qtz_sb + row_mx_input_scale_sb
+    per_degree = 0  # call-scoped buffers with one column per S tile
+    if cfg.fused_rope:
+        sin_fdim = dims.d_head if (pre is not None and pre.gamma_fused_in_rope_caches) else dims.d_head // 2
+        num_rope_bufs = _get_num_rope_scratch_bufs(has_qk_norm, dims.H)
+        per_s_tile += (dims.d_head + sin_fdim + num_rope_bufs * 2 * dims.d_head) * mm_bytes  # RoPEBuffers
+
+    post_loop = 0
+    if is_across:
+        # sumsq_accum_sb, inv_rms_sb and inv_rms_out_sb
+        fixed += 3 * max(2 * div_ceil(dims.S_shard, P_MAX), _AR_MIN_FREE) * f32_bytes
+        per_degree += f32_bytes  # narrow_sumsq_part_sb [P, degree]
+        ah_cfg = pre if (pre is not None and pre.q_norm == across) else cfg.qk_norm_post_rope
+        if ah_cfg.q_gamma_norm_weights is not None:
+            post_loop += dims.q_dim * mm_bytes  # q_gamma_seg_sb
+        if ah_cfg.k_gamma_norm_weights is not None:
+            post_loop += dims.kv_dim * mm_bytes  # k_gamma_seg_sb
+        post_loop += dims.q_dim * mm_bytes  # q_apply_sb
+        if dims.num_kv_heads > 0:
+            post_loop += dims.kv_dim * mm_bytes  # k_apply_sb
+        if cfg.fused_rope:
+            post_loop += (dims.d_head + dims.d_head // 2 + dims.q_dim) * mm_bytes  # cos, sin, RoPE scratch
+
+    budget = cfg.total_available_sbuf_space_to_this_kernel
+    best_degree = 0
+    best_space = 0
+    space_at_degree_1 = 0
+    for degree in range(1, min(div_ceil(dims.S_shard, P_MAX), NUM_HW_PSUM_BANKS) + 1):
+        group_width = min(dims.I, F_MAX * min(dims.num_512_tiles_per_I, NUM_HW_PSUM_BANKS // degree))
+        space = fixed + NUM_MX_WEIGHT_BUFFERS * group_width * x4_bytes + degree * per_degree + ALIGN_SLACK
+        if is_across:
+            space += group_width * f32_bytes  # sumsq_scratch_sb
+        space += max(degree * (per_s_tile + group_width * mm_bytes), post_loop)
+        if degree == 1:
+            space_at_degree_1 = space
+        if space <= budget:
+            best_degree = degree
+            best_space = space
+    kernel_assert(
+        best_degree > 0,
+        f"[QKV CTE Kernel] The narrow I-tile ROW_MX path does not fit in SBUF (I = {dims.I}): it needs"
+        f" {space_at_degree_1} B per partition at multi-buffering degree 1, and {budget} B are available.",
+    )
+    return best_degree, best_space
+
+
 def _use_weight_prefetch_mx(
     projected_sbuf_taken_space: int,
     cfg: QKV_CTE_Config,
@@ -5220,6 +6042,7 @@ def _num_prefetch_tiles_mx(
     projected_sbuf_taken_space: int,
     cfg: QKV_CTE_Config,
     dims: QKV_CTE_Dims,
+    scale_bytes_per_col: Optional[int] = None,
 ) -> int:
     """Graduated MX weight prefetch: how many of the H_128 weight tiles fit resident in SBUF.
 
@@ -5231,11 +6054,14 @@ def _num_prefetch_tiles_mx(
     N == 0 is the legacy chunked path. The 2-buffer chunk reservation stays in
     ``projected_sbuf_taken_space`` (needed for the non-resident tiles), so the room available
     for resident tiles is (avail - projected), and each resident tile costs weights+scales.
+    ``scale_bytes_per_col`` overrides the uint8 MX block scale per column (0 when there is none).
     """
     P_MAX = nl.tile_size.pmax
     H_pack = 4
     H_128_tiles = div_ceil(dims.H, P_MAX * H_pack)
-    per_tile_bytes = dims.I * (sizeinbytes(nl.float8_e4m3fn_x4) + sizeinbytes(nl.uint8))
+    if scale_bytes_per_col is None:
+        scale_bytes_per_col = sizeinbytes(nl.uint8)
+    per_tile_bytes = dims.I * (sizeinbytes(nl.float8_e4m3fn_x4) + scale_bytes_per_col)
     if per_tile_bytes <= 0:
         return 0
     free = cfg.total_available_sbuf_space_to_this_kernel - projected_sbuf_taken_space

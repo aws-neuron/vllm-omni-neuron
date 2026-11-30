@@ -14,6 +14,8 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
+from vllm_omni_neuron.diffusion.layers.rope_rotate_half import deinterleave_qk_columns
+
 from .dequant_loaders import _read_scalar_from_slice
 
 FP8_DTYPE = torch.float8_e4m3fn
@@ -21,82 +23,6 @@ FP8_DTYPE = torch.float8_e4m3fn
 P_MAX = 128
 MX_QUAD_WIDTH = 4
 MX_TILE_SIZE = P_MAX * MX_QUAD_WIDTH
-
-
-def deinterleave_perm(head_dim: int) -> torch.Tensor:
-    """Per-head column permutation so the kernel's rotate-half RoPE reproduces Wan's
-    interleaved RoPE.
-
-    Wan rotates interleaved lane pairs ``(2j, 2j+1)``; the QKV CTE kernel rotates the two
-    halves ``(i, i+d/2)``. Reordering the projection's output channels to ``[even | odd]``
-    lanes makes rotate-half on the reordered channels equal interleaved RoPE on the originals:
-    ``new[..., i] = old[..., perm[i]]`` with ``perm = [0,2,...,d-2, 1,3,...,d-1]``.
-    """
-    if head_dim % 2:
-        raise ValueError(f"head_dim must be even for interleaved RoPE, got {head_dim}")
-    half = head_dim // 2
-    idx = torch.arange(half)
-    return torch.cat([2 * idx, 2 * idx + 1])
-
-
-def _deinterleave_qk_columns(
-    tensor: torch.Tensor, q_size: int, kv_size: int, head_dim: int
-) -> torch.Tensor:
-    """Apply :func:`deinterleave_perm` to the Q and K channel blocks of a fused-QKV tensor laid
-    out ``[..., I]`` with ``I = q_size + 2*kv_size`` columns ordered ``[Q | K | V]``.
-
-    Permutes each Q and K head's ``head_dim`` lanes; leaves V untouched. Operates on the last
-    dimension so it applies uniformly to a ``[H, I]`` weight, a ``[1, I]`` bias, etc. Q and K get
-    the identical permutation, so the attention scores ``Q·Kᵀ`` are invariant.
-    """
-    device = tensor.device
-    perm = deinterleave_perm(head_dim).to(device)
-    # Build one column-permutation index (Q/K heads permuted, V identity) and do a single
-    # index_select, instead of separate reshape/index_select/cat allocations per block.
-    q_idx = torch.arange(q_size, device=device).reshape(-1, head_dim)[:, perm].flatten()
-    k_idx = q_size + torch.arange(kv_size, device=device).reshape(-1, head_dim)[:, perm].flatten()
-    v_idx = torch.arange(q_size + kv_size, tensor.shape[-1], device=device)
-    return tensor.index_select(-1, torch.cat((q_idx, k_idx, v_idx)))
-
-
-def deinterleave_gamma_row(gamma: torch.Tensor, head_dim: int) -> torch.Tensor:
-    """Apply the per-head :func:`deinterleave_perm` to a qk-norm gamma vector.
-
-    ``gamma`` is the ``DistributedRMSNorm`` weight over a full Q (or K) vector, shape
-    ``[n_heads * head_dim]``. Returns ``[1, n_heads * head_dim]`` with each head's lanes
-    permuted to match the de-interleaved weight/bias, so ``gamma * x`` stays aligned.
-    """
-    perm = deinterleave_perm(head_dim).to(gamma.device)
-    n_heads = gamma.numel() // head_dim
-    return gamma.reshape(n_heads, head_dim).index_select(-1, perm).reshape(1, n_heads * head_dim)
-
-
-def qk_norm_gamma_loader(
-    hidden_size: int,
-    num_shards: int,
-    head_dim: int,
-    deinterleave: bool,
-) -> SafetensorsWeightLoader:
-    """Load a qk-norm (``DistributedRMSNorm``) gamma into the kernel's ``[1, hidden_size]`` row.
-
-    TP-shards on dim 0 exactly like :class:`DistributedRMSNorm`, then shapes the gamma for the fused
-    QKV kernel. When ``deinterleave`` (the fused rotate-half RoPE path, self-attention) each head's
-    lanes are de-interleaved so the gamma stays aligned with the de-interleaved Q/K weight;
-    otherwise (cross-attention, which has no RoPE) it is only row-reshaped. Applied once at
-    checkpoint load, so the per-head permutation is not repeated every forward.
-    """
-    base = sharding_weight_loader(shard_dim=0, shard_size=hidden_size, num_shards=num_shards)
-    base_transform = base.transform
-
-    def transform(slices, rank):
-        gamma = base_transform(slices, rank)  # [hidden_size], TP-sharded
-        if deinterleave:
-            return deinterleave_gamma_row(
-                gamma, head_dim
-            )  # [1, hidden_size], per-head de-interleaved
-        return gamma.reshape(1, -1)  # [1, hidden_size]
-
-    return SafetensorsWeightLoader(transform=transform)
 
 
 def _upstream_qkv_weight_pack_3d(weight: torch.Tensor) -> torch.Tensor:
@@ -201,7 +127,7 @@ def packed_fused_qkv_weight_loader(
     """TP-shard and fuse Q/K/V, then pack ``[H, I]`` as ``[H//4, I, 4]``.
 
     When ``deinterleave`` (the fused rotate-half RoPE path), the Q/K output channels are
-    de-interleaved per head (:func:`_deinterleave_qk_columns`) BEFORE the MX pack, so the kernel's
+    de-interleaved per head (:func:`deinterleave_qk_columns`) BEFORE the MX pack, so the kernel's
     rotate-half RoPE reproduces Wan's interleaved RoPE. V is untouched. Otherwise the plain fused
     layout is kept.
     """
@@ -217,28 +143,8 @@ def packed_fused_qkv_weight_loader(
     def transform(slices, rank):
         weight = base_transform(slices, rank).contiguous()  # [H, I]
         if deinterleave:
-            weight = _deinterleave_qk_columns(weight, q_size, kv_size, head_dim).contiguous()
+            weight = deinterleave_qk_columns(weight, q_size, kv_size, head_dim).contiguous()
         return _upstream_qkv_weight_pack_3d(weight)
-
-    return SafetensorsWeightLoader(transform=transform)
-
-
-def packed_fused_qkv_bias_loader(
-    q_size: int,
-    kv_size: int,
-    head_dim: int,
-) -> SafetensorsWeightLoader:
-    """Fuse+shard the Q/K/V bias, de-interleaving Q/K per head to match the de-interleaved
-    weight (so ``x·W_perm + bias_perm`` stays aligned). V is untouched."""
-
-    def transform(slices, rank):
-        assert len(slices) == 3, "fused QKV bias loader expects [qB, kB, vB]"
-        parts = []
-        for sl, size in zip(slices, [q_size, kv_size, kv_size]):
-            start = rank * size
-            parts.append(sl[start : start + size])
-        bias = torch.cat(parts, dim=0)  # [I]
-        return _deinterleave_qk_columns(bias, q_size, kv_size, head_dim).contiguous()
 
     return SafetensorsWeightLoader(transform=transform)
 

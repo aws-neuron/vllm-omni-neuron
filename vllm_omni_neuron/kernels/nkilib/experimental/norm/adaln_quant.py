@@ -30,7 +30,9 @@ The modulation covers both flavors used by Wan2.2's DiT:
 ``mul`` and ``add`` are per-hidden vectors shared across all rows of the tensor, so the kernel
 processes a single "batch" of modulation at a time (the AdaLN scale/shift differ per batch
 element in the model; the caller loops over the batch dimension — see the bridge in
-``vllm_omni_neuron.diffusion.quantization.adaln_kernels``).
+``vllm_omni_neuron.diffusion.quantization.adaln_kernels``). They (and ``gate``) may instead hold
+one row per token, ``[OD, H]``, for models that modulate each row separately (MiniMax-H3 picks a
+row per (timestep, modality)); each token tile then loads its own rows.
 
 Quantization:
   * ``QuantizationType.NONE`` — emit the normalized tensor in the input dtype (norm-only fusion).
@@ -77,12 +79,20 @@ class AdaLNQuantKernelArgs(nl.NKIObject):
             here but not implemented in the NKI kernel (see module docstring).
         eps (float): Epsilon value for numerical stability.
         lower_bound (float): Non-negative clip bound for ROW quant input/scale (0 disables).
+        fold_rows (bool): For LayerNorm without quantization on few rows, spread each row over
+            several partitions (see ``_adaln_folded_kernel``); results are bit-identical.
+        round_gated_product (bool): Round ``gate * hidden`` to the compute dtype before the
+            residual add, as a separate compute-dtype multiply and add would.
+        fold_mul (bool): RMSNorm without a residual folds ``* mul`` into the norm.
     """
 
     norm_type: NormType = NormType.LAYER_NORM
     quantization_type: QuantizationType = QuantizationType.NONE
     eps: float = 1e-6
     lower_bound: float = 0.0
+    fold_rows: bool = False
+    round_gated_product: bool = False
+    fold_mul: bool = True
 
     def __post_init__(self):
         kernel_assert(
@@ -123,6 +133,7 @@ def adaln_quant_kernel(
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     residual: nl.NkiTensor = None,
     gate: nl.NkiTensor = None,
+    row_indices: nl.NkiTensor = None,
 ) -> nl.NkiTensor:
     """Fused (Layer|RMS)Norm + modulation + optional FP8 ROW quantization along the last dim.
 
@@ -130,7 +141,8 @@ def adaln_quant_kernel(
 
         x    = residual + gate * hidden   # fused gated residual add (identity when residual=None)
         xhat = LayerNorm(x)               # or RMSNorm(x), or x when NO_NORM
-        y    = xhat * mul + add           # mul / add broadcast over rows (per-hidden vectors)
+        y    = xhat * mul + add           # mul / add per-hidden (broadcast over rows) or per-row
+                                          # RMSNorm, no residual: (x * mul) * rsqrt(E[x^2] + eps)
         out  = Quantize(y)                # NONE -> y (input dtype); ROW -> per-row FP8 (+ scale tail)
 
     Dimensions:
@@ -141,16 +153,19 @@ def adaln_quant_kernel(
         hidden (nl.NkiTensor): ``[..., H]`` input hidden states on HBM (>= 2 dims). When
             ``residual`` is given this is the sub-layer output being gated and added.
         kargs (AdaLNQuantKernelArgs): Kernel configuration.
-        mul (nl.NkiTensor): ``[H]`` or ``[1, H]`` multiplicative modulation (gamma, or 1+scale).
-            ``None`` skips the multiply.
-        add (nl.NkiTensor): ``[H]`` or ``[1, H]`` additive modulation (beta, or shift). ``None``
-            skips the add.
+        mul (nl.NkiTensor): ``[H]`` or ``[1, H]`` multiplicative modulation (gamma, or 1+scale),
+            or ``[OD, H]`` with one row per token. ``None`` skips the multiply.
+        add (nl.NkiTensor): ``[H]``, ``[1, H]`` or ``[OD, H]`` additive modulation (beta, or
+            shift). ``None`` skips the add.
         dtype_mode (DtypeMode): FP8 E4M3 dtype selection for ROW quant output.
             ``NON_OCP`` -> ``nl.float8_e4m3`` (max 240); ``OCP`` -> ``nl.float8_e4m3fn`` (max 448).
         residual (nl.NkiTensor): ``[..., H]`` residual added to ``gate * hidden`` before the norm.
             ``None`` disables the fused add (plain ``Norm(hidden)`` semantics, single return value).
-        gate (nl.NkiTensor): ``[H]`` or ``[1, H]`` multiplier applied to ``hidden`` before the
-            residual add, or ``None`` (plain add). Ignored when ``residual`` is ``None``.
+        gate (nl.NkiTensor): ``[H]``, ``[1, H]`` or ``[OD, H]`` multiplier applied to ``hidden``
+            before the residual add, or ``None`` (plain add). Ignored when ``residual`` is ``None``.
+        row_indices (nl.NkiTensor): ``[OD, 1]`` int32 table row per token, or ``None``. With it, a
+            2-D ``mul`` / ``add`` / ``gate`` with more than one row is a ``[T, H]`` table of
+            distinct rows that each token tile gathers its rows from (an indirect DMA).
 
     Returns:
         nl.NkiTensor: when ``residual`` is ``None``, the modulated output — ``[..., H + 4]`` FP8 for
@@ -173,7 +188,7 @@ def adaln_quant_kernel(
         tile_info, kargs.eps, tensor_proc_shape, dtype_mode=dtype_mode, input_dtype=hidden.dtype
     )
 
-    _validate_kernel_input(hidden, mul, add, constants, residual, gate)
+    _validate_kernel_input(hidden, mul, add, constants, residual, gate, row_indices)
 
     if kargs.is_row_quant():
         out_tensor_shape = tuple(
@@ -214,6 +229,7 @@ def adaln_quant_kernel(
             residual_hbm=residual_hbm_view,
             gate=gate,
             residual_out_hbm=residual_out_hbm_view if residual != None else None,
+            row_indices=row_indices,
         )
     else:
         _adaln_quant_single_core_kernel(
@@ -227,6 +243,7 @@ def adaln_quant_kernel(
             residual_hbm=residual_hbm_view,
             gate_hbm=gate,
             residual_out_hbm=residual_out_hbm_view if residual != None else None,
+            row_indices_hbm=row_indices,
         )
 
     if residual != None:
@@ -239,6 +256,63 @@ def _collapse_shape_major_dimensions(shape: tuple[int, ...]) -> tuple[int, int]:
     return (math.prod(shape[:-1]), shape[-1])
 
 
+def adaln_epilogue(
+    kargs: AdaLNQuantKernelArgs,
+    hidden: nl.NkiTensor,
+    mul: nl.NkiTensor,
+    add: nl.NkiTensor,
+    out: nl.NkiTensor,
+    residual: nl.NkiTensor,
+    gate: nl.NkiTensor,
+    residual_out: nl.NkiTensor,
+    row_sum=None,
+    width: int = None,
+    row_indices: nl.NkiTensor = None,
+) -> None:
+    """:func:`adaln_quant_kernel`'s pipeline on HBM the caller already owns, for kernels that run it
+    as an epilogue (FGCC's reduce-scatter fuses the AdaLN that follows it; see ``fgcc.py``).
+
+    ``hidden`` is ``[rows, H]``; every other tensor is a view of the same rows (``mul`` / ``add`` /
+    ``gate`` may instead be one ``[H]`` or ``[1, H]`` vector for all of them, or with ``row_indices``
+    a table, as in :func:`adaln_quant_kernel`). Rows are independent, so the caller is free to split
+    them over its LNC programs. Quantization is not supported here: an epilogue's consumer is the
+    next op in the caller's graph, not a quantized projection.
+
+    A caller holding only some of each row's columns (such as one LNC program's) passes ``row_sum``,
+    which maps a token tile's per-row RMSNorm sum of squares over those columns (``[128, 1]`` fp32,
+    its row count and the tile's index) to the whole row's, and ``width``, the whole row's columns.
+    """
+    kernel_assert(
+        kargs.quantization_type == QuantizationType.NONE,
+        f"{kargs.quantization_type.name} quantization is not supported in an AdaLN epilogue",
+    )
+    processing_shape = _collapse_shape_major_dimensions(hidden.shape)
+    tile_info = build_adaln_quant_tile_info(processing_shape)
+    constants = build_adaln_quant_constants(
+        tile_info, kargs.eps, processing_shape, input_dtype=hidden.dtype
+    )
+    _validate_kernel_input(hidden, mul, add, constants, residual, gate, row_indices)
+    kernel_assert(
+        row_sum == None or not kargs.needs_normalization() or kargs.needs_rms_norm(),
+        "row_sum exchanges RMSNorm's sum of squares only",
+    )
+    _adaln_quant_single_core_kernel(
+        kargs,
+        tile_info,
+        constants,
+        hidden,
+        mul,
+        add,
+        out,
+        residual_hbm=residual,
+        gate_hbm=gate,
+        residual_out_hbm=residual_out,
+        row_sum=row_sum,
+        width=width,
+        row_indices_hbm=row_indices,
+    )
+
+
 def _validate_kernel_input(
     hidden: nl.NkiTensor,
     mul: nl.NkiTensor,
@@ -246,6 +320,7 @@ def _validate_kernel_input(
     constants: AdaLNQuantConstants,
     residual: nl.NkiTensor = None,
     gate: nl.NkiTensor = None,
+    row_indices: nl.NkiTensor = None,
 ) -> None:
     """Validate kernel inputs (shapes and supported ranges)."""
     kernel_assert(
@@ -257,7 +332,8 @@ def _validate_kernel_input(
         f"Hidden dimension {constants.proc_dim_size} exceeds maximum {constants.MAX_H}",
     )
 
-    # gate is a per-hidden vector like mul/add; residual is a full [..., H] tensor matching hidden.
+    # gate is a per-hidden (or per-row) vector like mul/add; residual is a full [..., H] tensor
+    # matching hidden.
     for name, vec in (("mul", mul), ("add", add), ("gate", gate)):
         if vec != None:
             kernel_assert(
@@ -268,11 +344,21 @@ def _validate_kernel_input(
                 vec.shape[-1] == constants.proc_dim_size,
                 f"{name} vector length must equal {constants.proc_dim_size} but got {vec.shape[-1]}",
             )
-            if len(vec.shape) == 2:
+            if len(vec.shape) == 2 and row_indices == None:
                 kernel_assert(
-                    vec.shape[0] <= 1,
-                    f"{name} first dimension {vec.shape[0]} must be at most 1",
+                    vec.shape[0] <= 1 or vec.shape[0] == constants.outer_dim_size,
+                    f"{name} first dimension {vec.shape[0]} must be at most 1 or "
+                    f"{constants.outer_dim_size}",
                 )
+
+    if row_indices != None:
+        # A table's own row count is unconstrained; only the index column lines up with the tokens.
+        kernel_assert(
+            len(row_indices.shape) == 2
+            and row_indices.shape[0] == constants.outer_dim_size
+            and row_indices.shape[1] == 1,
+            f"row_indices must be [{constants.outer_dim_size}, 1] but got {row_indices.shape}",
+        )
 
     if gate != None:
         kernel_assert(
@@ -302,6 +388,57 @@ def _load_input_tensor_tile(
     )
 
 
+def _is_per_row(vec: nl.NkiTensor, outer_dim_size: int) -> bool:
+    """Whether a mul / add / gate input holds one row per token (``[OD, H]``), 1-row shards too."""
+    return vec != None and len(vec.shape) == 2 and vec.shape[0] == outer_dim_size
+
+
+def _is_table(vec: nl.NkiTensor, row_indices: nl.NkiTensor) -> bool:
+    """Whether a mul / add / gate input is a table of distinct rows to gather by ``row_indices``.
+
+    A single-row ``[1, H]`` input stays a broadcast vector, so a table-mode caller can still pass
+    one shared vector next to its gathered ones.
+    """
+    return row_indices != None and vec != None and len(vec.shape) == 2 and vec.shape[0] > 1
+
+
+def _load_rows_tile(
+    tile_info: AdaLNQuantTileInfo,
+    constants: AdaLNQuantConstants,
+    rows_hbm: nl.NkiTensor,
+    outer_tile_num: int,
+    indices_hbm: nl.NkiTensor = None,
+) -> nl.NkiTensor:
+    """One token tile's rows of a per-row mul / add / gate input, in its own dtype, or of a table
+    (``_is_table``) gathered by the tile's slice of ``indices_hbm``."""
+    rows_sbuf = nl.ndarray(
+        (tile_info.outer_tile_size, constants.proc_dim_size), dtype=rows_hbm.dtype, buffer=nl.sbuf
+    )
+    if not _is_table(rows_hbm, indices_hbm):
+        _load_input_tensor_tile(tile_info, constants, rows_hbm, outer_tile_num, rows_sbuf)
+        return rows_sbuf
+
+    proc = constants.proc_dim_size
+    outer_offset = tile_info.outer_tile_size * outer_tile_num
+    num_p = min(tile_info.outer_tile_size, constants.outer_dim_size - outer_offset)
+    index_sbuf = nl.ndarray((tile_info.outer_tile_size, 1), dtype=indices_hbm.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=index_sbuf[0:num_p, 0:1], src=indices_hbm[outer_offset : outer_offset + num_p, 0:1]
+    )
+    # Each partition reads table row index_sbuf[p]: the pattern's partition stride is the table's
+    # row stride, so an index counts whole rows.
+    nisa.dma_copy(
+        dst=rows_sbuf[0:num_p, 0:proc],
+        src=rows_hbm.ap(
+            pattern=[[rows_hbm.strides[0], num_p], [1, proc]],
+            offset=0,
+            vector_offset=index_sbuf.ap(pattern=[[1, num_p], [1, 1]], offset=0),
+            indirect_dim=0,
+        ),
+    )
+    return rows_sbuf
+
+
 # bn_stats processes up to 512 free elements per call and emits 6 partial stats; bn_aggr folds the
 # per-tile stats into [mean, var]. Matches the QKV-CTE / MLP-CTE LayerNorm pattern.
 _BN_STATS_TILE_SIZE = 512
@@ -317,12 +454,19 @@ def _normalize_tile(
     out_tile_sbuf: nl.NkiTensor,
     scratch_sbuf: nl.NkiTensor,
     stat_b_sbuf: nl.NkiTensor,
+    mul_tile_sbuf: nl.NkiTensor = None,
+    row_sum=None,
+    width: int = None,
 ) -> None:
     """Normalize a tile (LayerNorm or RMSNorm) along the free (hidden) dim into ``out_tile_sbuf``.
 
     LayerNorm: ``xhat = (x - mean) * rsqrt(var + eps)`` with a numerically stable ``mean`` / ``var``
     from ``bn_stats`` + ``bn_aggr`` (matches ``F.layer_norm``).
-    RMSNorm:   ``xhat = x * rsqrt(E[x^2] + eps)``.
+    RMSNorm:   ``xhat = x * rsqrt(E[x^2] + eps)``. When ``mul_tile_sbuf`` is given, the RMSNorm path
+    also applies the ``* mul`` modulation, deferring the per-token scale:
+    ``(x * mul) * rsqrt(E[x^2] + eps)``. The Vector engine computes ``x * mul`` while the Scalar
+    engine reduces ``x^2``, then applies the scale in one full-row pass. LayerNorm ignores
+    ``mul_tile_sbuf``: its statistics run on the Vector engine, so there is nothing to overlap.
 
     Reads from ``in_tile_sbuf`` and writes the normalized result to ``out_tile_sbuf`` (they alias
     in-place for both quant modes, which run the norm value in the compute/bf16 dtype). The mean/var
@@ -332,12 +476,33 @@ def _normalize_tile(
         scratch_sbuf (nl.NkiTensor): ``[ODT, H]`` full-width scratch (RMSNorm reduction dst, or the
             ``bn_stats`` output for LayerNorm).
         stat_b_sbuf (nl.NkiTensor): ``[ODT, 1]`` per-partition scalar scratch (RMSNorm ``inv_rms``).
+        mul_tile_sbuf (nl.NkiTensor): ``[ODT, H]`` broadcast or per-row ``mul`` (RMSNorm only), or
+            ``None``.
+        row_sum, width: RMSNorm over a row of ``width`` columns of which the tile holds some; see
+            :func:`adaln_epilogue`.
     """
     outer_offset = tile_info.outer_tile_size * outer_tile_num
     num_p = min(tile_info.outer_tile_size, constants.outer_dim_size - outer_offset)
     proc = constants.proc_dim_size
 
     if kargs.needs_rms_norm():
+        scale_src_sbuf = in_tile_sbuf
+        if mul_tile_sbuf != None:
+            # z = x * mul, issued before the reduction so the Vector engine overlaps the
+            # Scalar-engine sum of squares, which still reads x from in_tile_sbuf.
+            scale_src_sbuf = nl.ndarray(
+                (tile_info.outer_tile_size, proc), dtype=constants.compute_data_type, buffer=nl.sbuf
+            )
+            for proc_tile_num in range(tile_info.proc_tile_count):
+                proc_offset = tile_info.proc_tile_size * proc_tile_num
+                num_f = min(tile_info.proc_tile_size, proc - proc_offset)
+                nisa.tensor_tensor(
+                    dst=scale_src_sbuf[0:num_p, proc_offset : proc_offset + num_f],
+                    data1=in_tile_sbuf[0:num_p, proc_offset : proc_offset + num_f],
+                    data2=mul_tile_sbuf[0:num_p, proc_offset : proc_offset + num_f],
+                    op=nl.multiply,
+                    engine=nisa.vector_engine,
+                )
         # sum of squares over the free dim -> stat_b.
         nisa.activation_reduce(
             dst=scratch_sbuf[0:num_p, 0:proc],
@@ -347,18 +512,20 @@ def _normalize_tile(
             reduce_res=stat_b_sbuf[0:num_p, 0:1],
             scale=1.0,
         )
-        # inv_rms = rsqrt(sum_sq / H + eps).
+        if row_sum != None:
+            stat_b_sbuf = row_sum(stat_b_sbuf, num_p, outer_tile_num)
+        # inv_rms = rsqrt(sum_sq / H + eps), H the whole row's width.
         nisa.activation(
             dst=stat_b_sbuf[0:num_p, 0:1],
             op=nl.rsqrt,
             data=stat_b_sbuf[0:num_p, 0:1],
             bias=constants.eps_bias_sbuf[0:num_p, 0:1],
-            scale=constants.inv_proc_dim,
+            scale=constants.inv_proc_dim if width == None else 1.0 / width,
         )
-        # xhat = x * inv_rms  (written to out_tile, fp32 for the norm-only path).
+        # xhat = x * inv_rms, or (x * mul) * inv_rms, as one full-row op (in the compute dtype).
         nisa.tensor_scalar(
             dst=out_tile_sbuf[0:num_p, 0:proc],
-            data=in_tile_sbuf[0:num_p, 0:proc],
+            data=scale_src_sbuf[0:num_p, 0:proc],
             op0=nl.multiply,
             operand0=stat_b_sbuf[0:num_p, 0:1],
         )
@@ -576,21 +743,22 @@ def _fuse_gated_residual_tile(
     in_tile_sbuf: nl.NkiTensor,
     res_tile_sbuf: nl.NkiTensor,
     bc_gate_sbuf: nl.NkiTensor,
+    product_dtype=nl.float32,
 ) -> None:
-    """In place: ``in_tile = res_tile + gate * in_tile``, with the gated product kept in fp32.
+    """In place: ``in_tile = res_tile + gate * in_tile``, with the gated product kept in ``product_dtype``.
 
     ``in_tile_sbuf`` enters holding the sub-layer output ``x`` and leaves holding the fused gated
     residual sum ``t = residual + gate * x`` (the block's carried residual). ``bc_gate_sbuf`` is the
-    fp32 gate already broadcast across the partition (token) axis (``None`` -> plain add; see
-    :func:`_broadcast_vector_full`). The product accumulates in fp32 and rounds to bf16 only at the
-    add's store, so an fp32 gate matches the pre-fusion framework gated add
+    fp32 gate, broadcast across the partition (token) axis (see :func:`_broadcast_vector_full`) or
+    one row per token (``None`` -> plain add). The product accumulates in fp32 and rounds to bf16
+    only at the add's store, so an fp32 gate matches the pre-fusion framework gated add
     (``attn_out.bf16 * gate.fp32`` in fp32).
     """
     proc = constants.proc_dim_size
     if bc_gate_sbuf != None:
         # gate * x into an fp32 accumulator so the product isn't rounded to bf16 before the add.
         fuse_sbuf = nl.ndarray(
-            (tile_info.outer_tile_size, proc), dtype=nl.float32, buffer=nl.sbuf
+            (tile_info.outer_tile_size, proc), dtype=product_dtype, buffer=nl.sbuf
         )
         for proc_tile_num in range(tile_info.proc_tile_count):
             proc_offset = tile_info.proc_tile_size * proc_tile_num
@@ -612,6 +780,162 @@ def _fuse_gated_residual_tile(
     )
 
 
+_FOLD_FACTORS = (6, 3, 2)
+
+
+def _fold_factor(kargs: AdaLNQuantKernelArgs, constants: AdaLNQuantConstants) -> int:
+    """Largest fold ``F`` with ``rows * F <= pmax`` and ``H / F`` a multiple of the bn_stats tile; 1 = no fold."""
+    if (
+        not kargs.fold_rows
+        or kargs.is_row_quant()
+        or kargs.norm_type != NormType.LAYER_NORM
+    ):
+        return 1
+    rows, proc = constants.outer_dim_size, constants.proc_dim_size
+    for fold in _FOLD_FACTORS:
+        if proc % (fold * _BN_STATS_TILE_SIZE) == 0 and rows * fold <= nl.tile_size.pmax:
+            return fold
+    return 1
+
+
+def _fold_copy(dst, src, rows: int, chunk: int, fold: int, to_folded: bool) -> None:
+    """DMA between the row layout ``[rows, fold * chunk]`` and the folded ``[fold * rows, chunk]``."""
+    for k in range(fold):
+        if to_folded:
+            nisa.dma_copy(
+                dst=dst[k * rows : (k + 1) * rows, 0:chunk],
+                src=src[0:rows, k * chunk : (k + 1) * chunk],
+            )
+        else:
+            nisa.dma_copy(
+                dst=dst[0:rows, k * chunk : (k + 1) * chunk],
+                src=src[k * rows : (k + 1) * rows, 0:chunk],
+            )
+
+
+def _broadcast_vector_folded(vec_sbuf, bc_sbuf, rows: int, chunk: int, fold: int) -> None:
+    """``bc[k * rows + r, f] = vec[k * chunk + f]``: one PE selection matmul per fold, accumulated in PSUM.
+
+    Each output gets one ``1.0 * v`` product plus zero products, so it holds ``v`` exactly.
+    """
+    parts = rows * fold
+    tile = nl.tile_size.gemm_moving_fmax
+    select = nl.ndarray((1, fold * parts), dtype=vec_sbuf.dtype, buffer=nl.sbuf)
+    nisa.memset(select, value=0.0)
+    for k in range(fold):
+        nisa.memset(select[0:1, k * parts + k * rows : k * parts + (k + 1) * rows], value=1.0)
+    for j in range(chunk // tile):
+        bc_psum = nl.ndarray((parts, tile), dtype=nl.float32, buffer=nl.psum)
+        for k in range(fold):
+            nisa.nc_matmul(
+                dst=bc_psum[0:parts, 0:tile],
+                stationary=select[0:1, k * parts : (k + 1) * parts],
+                moving=vec_sbuf[0:1, k * chunk + j * tile : k * chunk + (j + 1) * tile],
+                accumulate=k > 0,
+            )
+        nisa.tensor_copy(dst=bc_sbuf[0:parts, j * tile : (j + 1) * tile], src=bc_psum[0:parts, 0:tile])
+
+
+def _adaln_folded_kernel(
+    tile_info: AdaLNQuantTileInfo,
+    constants: AdaLNQuantConstants,
+    fold: int,
+    in_tensor_hbm: nl.NkiTensor,
+    mul_hbm: nl.NkiTensor,
+    add_hbm: nl.NkiTensor,
+    out_tensor_hbm: nl.NkiTensor,
+    residual_hbm: nl.NkiTensor = None,
+    gate_hbm: nl.NkiTensor = None,
+    residual_out_hbm: nl.NkiTensor = None,
+    product_dtype=nl.float32,
+) -> None:
+    """LayerNorm path for ``rows * fold <= pmax``: row ``r``, columns ``[k * C, (k + 1) * C)`` on partition ``k * rows + r``.
+
+    Elementwise work covers ``fold`` times more partitions on a ``1 / fold`` free size. The bn_stats of each
+    512-column group are gathered to the row layout for bn_aggr, and mean / inv_std are copied back, so each
+    value passes through the same instructions and dtypes as in ``_adaln_quant_single_core_kernel``.
+    """
+    rows, proc = constants.outer_dim_size, constants.proc_dim_size
+    chunk = proc // fold
+    parts = rows * fold
+    tile = tile_info.proc_tile_size
+    groups = chunk // _BN_STATS_TILE_SIZE
+    cdt = constants.compute_data_type
+
+    bc = {}
+    for name, vec_hbm, dtype in (("mul", mul_hbm, cdt), ("add", add_hbm, cdt), ("gate", gate_hbm, nl.float32)):
+        if vec_hbm != None:
+            vec_sbuf = nl.ndarray((1, proc), dtype=vec_hbm.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=vec_sbuf[0:1, 0:proc], src=vec_hbm.reshape((1, proc))[0:1, 0:proc])
+            bc[name] = nl.ndarray((parts, chunk), dtype=dtype, buffer=nl.sbuf)
+            _broadcast_vector_folded(vec_sbuf, bc[name], rows, chunk, fold)
+
+    work = nl.ndarray((parts, chunk), dtype=cdt, buffer=nl.sbuf)
+    _fold_copy(work, in_tensor_hbm, rows, chunk, fold, to_folded=True)
+
+    if residual_hbm != None:
+        res_sbuf = nl.ndarray((parts, chunk), dtype=cdt, buffer=nl.sbuf)
+        _fold_copy(res_sbuf, residual_hbm, rows, chunk, fold, to_folded=True)
+        add_src = work
+        if gate_hbm != None:
+            add_src = nl.ndarray((parts, chunk), dtype=product_dtype, buffer=nl.sbuf)
+            for j in range(chunk // tile):
+                nisa.tensor_tensor(
+                    dst=add_src[0:parts, j * tile : (j + 1) * tile],
+                    data1=work[0:parts, j * tile : (j + 1) * tile],
+                    data2=bc["gate"][0:parts, j * tile : (j + 1) * tile],
+                    op=nl.multiply,
+                )
+        nisa.tensor_tensor(
+            dst=work[0:parts, 0:chunk],
+            data1=add_src[0:parts, 0:chunk],
+            data2=res_sbuf[0:parts, 0:chunk],
+            op=nl.add,
+        )
+        _fold_copy(residual_out_hbm, work, rows, chunk, fold, to_folded=False)
+
+    stats = nl.ndarray((parts, groups * _BN_STATS_DST_SIZE), dtype=nl.float32, buffer=nl.sbuf)
+    for g in range(groups):
+        nisa.bn_stats(
+            dst=stats[0:parts, g * _BN_STATS_DST_SIZE : (g + 1) * _BN_STATS_DST_SIZE],
+            data=work[0:parts, g * _BN_STATS_TILE_SIZE : (g + 1) * _BN_STATS_TILE_SIZE],
+        )
+    row_width = groups * _BN_STATS_DST_SIZE
+    row_stats = nl.ndarray((rows, fold * row_width), dtype=nl.float32, buffer=nl.sbuf)
+    _fold_copy(row_stats, stats, rows, row_width, fold, to_folded=False)
+    aggr = nl.ndarray((rows, 2), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.bn_aggr(dst=aggr[0:rows, 0:2], data=row_stats[0:rows, 0 : fold * row_width])
+    nisa.activation(
+        dst=aggr[0:rows, 1:2],
+        op=nl.rsqrt,
+        data=aggr[0:rows, 1:2],
+        bias=constants.eps_bias_sbuf[0:rows, 0:1],
+        scale=1.0,
+    )
+    folded_aggr = nl.ndarray((parts, 2), dtype=nl.float32, buffer=nl.sbuf)
+    for k in range(fold):
+        nisa.dma_copy(dst=folded_aggr[k * rows : (k + 1) * rows, 0:2], src=aggr[0:rows, 0:2])
+    nisa.tensor_scalar(
+        dst=work[0:parts, 0:chunk],
+        data=work[0:parts, 0:chunk],
+        op0=nl.subtract,
+        operand0=folded_aggr[0:parts, 0:1],
+        op1=nl.multiply,
+        operand1=folded_aggr[0:parts, 1:2],
+    )
+
+    for j in range(chunk // tile):
+        for name, op in (("mul", nl.multiply), ("add", nl.add)):
+            if name in bc:
+                nisa.tensor_tensor(
+                    dst=work[0:parts, j * tile : (j + 1) * tile],
+                    data1=work[0:parts, j * tile : (j + 1) * tile],
+                    data2=bc[name][0:parts, j * tile : (j + 1) * tile],
+                    op=op,
+                )
+    _fold_copy(out_tensor_hbm, work, rows, chunk, fold, to_folded=False)
+
+
 def _adaln_quant_single_core_kernel(
     kargs: AdaLNQuantKernelArgs,
     tile_info: AdaLNQuantTileInfo,
@@ -623,12 +947,38 @@ def _adaln_quant_single_core_kernel(
     residual_hbm: nl.NkiTensor = None,
     gate_hbm: nl.NkiTensor = None,
     residual_out_hbm: nl.NkiTensor = None,
+    row_sum=None,
+    width: int = None,
+    row_indices_hbm: nl.NkiTensor = None,
 ) -> None:
     """Process every outer (token) tile: fuse gated residual add, normalize, modulate, quantize, store.
 
     When ``residual_hbm`` is given, each tile first computes ``t = residual + gate * hidden`` and
     stores that bf16 sum to ``residual_out_hbm`` before normalizing ``t`` for the main output.
+    With ``row_indices_hbm``, a multi-row ``mul`` / ``add`` / ``gate`` is a table each tile gathers
+    its rows from.
     """
+    product_dtype = constants.compute_data_type if kargs.round_gated_product else nl.float32
+    fold = _fold_factor(kargs, constants)
+    if fold > 1:
+        kernel_assert(
+            row_indices_hbm == None,
+            "gathered modulation rows are not implemented for the folded few-row layout",
+        )
+        return _adaln_folded_kernel(
+            tile_info,
+            constants,
+            fold,
+            in_tensor_hbm,
+            mul_hbm,
+            add_hbm,
+            out_tensor_hbm,
+            residual_hbm=residual_hbm,
+            gate_hbm=gate_hbm,
+            residual_out_hbm=residual_out_hbm,
+            product_dtype=product_dtype,
+        )
+
     proc = constants.proc_dim_size
     is_row = kargs.is_row_quant()
 
@@ -638,15 +988,19 @@ def _adaln_quant_single_core_kernel(
     # NONE rounds to BF16 at the store, so the bf16-vs-fp32 normalized value lands on the same output
     # code either way. The mean/var reduction still runs in fp32 in-kernel (see `_normalize_tile`)
     # for numerical stability.
+    # Per-row inputs and gathered tables skip the broadcast; each token tile loads its own rows below.
+    mul_rows = _is_table(mul_hbm, row_indices_hbm) or _is_per_row(mul_hbm, constants.outer_dim_size)
+    add_rows = _is_table(add_hbm, row_indices_hbm) or _is_per_row(add_hbm, constants.outer_dim_size)
+    gate_rows = _is_table(gate_hbm, row_indices_hbm) or _is_per_row(gate_hbm, constants.outer_dim_size)
     mul_sbuf = add_sbuf = gate_sbuf = None
-    if mul_hbm != None:
+    if mul_hbm != None and not mul_rows:
         mul_sbuf = nl.ndarray((1, proc), dtype=mul_hbm.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=mul_sbuf[0:1, 0:proc], src=mul_hbm.reshape((1, proc))[0:1, 0:proc])
-    if add_hbm != None:
+    if add_hbm != None and not add_rows:
         add_sbuf = nl.ndarray((1, proc), dtype=add_hbm.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=add_sbuf[0:1, 0:proc], src=add_hbm.reshape((1, proc))[0:1, 0:proc])
     gate_ones_sbuf = None
-    if gate_hbm != None:
+    if gate_hbm != None and not gate_rows:
         gate_sbuf = nl.ndarray((1, proc), dtype=gate_hbm.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=gate_sbuf[0:1, 0:proc], src=gate_hbm.reshape((1, proc))[0:1, 0:proc])
         # ones matched to the gate dtype (nc_matmul needs same-dtype operands).
@@ -672,6 +1026,11 @@ def _adaln_quant_single_core_kernel(
             tile_info, constants, gate_sbuf, bc_gate_sbuf, ones_sbuf=gate_ones_sbuf
         )
 
+    # Not after a fused residual add: there the fold fails MiniMax-H3's 768p DiT accuracy.
+    mul_in_norm = (
+        kargs.fold_mul and kargs.needs_rms_norm() and mul_hbm != None and residual_hbm == None
+    )
+
     for outer_tile_num in range(tile_info.outer_tile_count):
         outer_offset = tile_info.outer_tile_size * outer_tile_num
         num_p = min(tile_info.outer_tile_size, constants.outer_dim_size - outer_offset)
@@ -681,6 +1040,18 @@ def _adaln_quant_single_core_kernel(
         )
         _load_input_tensor_tile(tile_info, constants, in_tensor_hbm, outer_tile_num, in_tile_sbuf)
 
+        mul_tile_sbuf = (
+            _load_rows_tile(tile_info, constants, mul_hbm, outer_tile_num, row_indices_hbm) if mul_rows else bc_mul_sbuf
+        )
+        add_tile_sbuf = (
+            _load_rows_tile(tile_info, constants, add_hbm, outer_tile_num, row_indices_hbm) if add_rows else bc_add_sbuf
+        )
+        gate_tile_sbuf = (
+            _load_rows_tile(tile_info, constants, gate_hbm, outer_tile_num, row_indices_hbm)
+            if gate_rows
+            else bc_gate_sbuf
+        )
+
         if residual_hbm != None:
             # Fuse t = residual + gate * hidden in place, then store t before the norm overwrites
             # in_tile_sbuf (in_tile and residual_out share the input dtype, so no copy needed).
@@ -689,7 +1060,7 @@ def _adaln_quant_single_core_kernel(
             )
             _load_input_tensor_tile(tile_info, constants, residual_hbm, outer_tile_num, res_tile_sbuf)
             _fuse_gated_residual_tile(
-                tile_info, constants, num_p, in_tile_sbuf, res_tile_sbuf, bc_gate_sbuf
+                tile_info, constants, num_p, in_tile_sbuf, res_tile_sbuf, gate_tile_sbuf, product_dtype
             )
             nisa.dma_copy(
                 dst=residual_out_hbm[outer_offset : outer_offset + num_p, 0:proc],
@@ -716,9 +1087,19 @@ def _adaln_quant_single_core_kernel(
                 work_sbuf,
                 scratch_sbuf,
                 stat_b_sbuf,
+                mul_tile_sbuf=mul_tile_sbuf if mul_in_norm else None,
+                row_sum=row_sum,
+                width=width,
             )
 
-        _modulate_tile(tile_info, constants, num_p, work_sbuf, bc_mul_sbuf, bc_add_sbuf)
+        _modulate_tile(
+            tile_info,
+            constants,
+            num_p,
+            work_sbuf,
+            None if mul_in_norm else mul_tile_sbuf,
+            add_tile_sbuf,
+        )
 
         if is_row:
             quant_tile_sbuf = nl.ndarray(
@@ -746,16 +1127,9 @@ def _adaln_quant_single_core_kernel(
                 out_tensor_hbm,
             )
         else:
-            # NO quant: copy the bf16 normalized+modulated tile to the output dtype and store.
-            out_tile_sbuf = nl.ndarray(
-                (tile_info.outer_tile_size, proc), dtype=out_tensor_hbm.dtype, buffer=nl.sbuf
-            )
-            nisa.tensor_copy(
-                dst=out_tile_sbuf[0:num_p, 0:proc],
-                src=work_sbuf[0:num_p, 0:proc],
-            )
+            # NO quant: the tile is already in the output (hidden) dtype, so store it directly.
             _store_tile(
-                kargs, tile_info, constants, outer_tile_num, out_tile_sbuf, None, out_tensor_hbm
+                kargs, tile_info, constants, outer_tile_num, work_sbuf, None, out_tensor_hbm
             )
 
 
@@ -769,6 +1143,7 @@ def _adaln_quant_sharded_kernel(
     residual_hbm: nl.NkiTensor = None,
     gate: nl.NkiTensor = None,
     residual_out_hbm: nl.NkiTensor = None,
+    row_indices: nl.NkiTensor = None,
 ) -> None:
     """1D SPMD sharding on the outer (token) dimension; each row is independent."""
     outer_dim, _ = in_tensor_hbm.shape
@@ -788,7 +1163,12 @@ def _adaln_quant_sharded_kernel(
     outer_dim_idx = nl.ds(shard_offset, shard_size)
     in_shard_hbm = in_tensor_hbm[outer_dim_idx, :]
     out_shard_hbm = out_tensor_hbm[outer_dim_idx, :]
-    # gate is a per-hidden [1, H] / [H] vector (shard-invariant); residual shards on the token axis.
+    # Per-hidden mul / add / gate vectors and gathered tables are shard-invariant; per-row ones,
+    # the index column and residual shard on the token axis.
+    mul_shard_hbm = mul_hbm[outer_dim_idx, :] if _is_per_row(mul_hbm, outer_dim) and not _is_table(mul_hbm, row_indices) else mul_hbm
+    add_shard_hbm = add_hbm[outer_dim_idx, :] if _is_per_row(add_hbm, outer_dim) and not _is_table(add_hbm, row_indices) else add_hbm
+    gate_shard = gate[outer_dim_idx, :] if _is_per_row(gate, outer_dim) and not _is_table(gate, row_indices) else gate
+    row_indices_shard = row_indices[outer_dim_idx, :] if row_indices != None else None
     residual_shard_hbm = residual_hbm[outer_dim_idx, :] if residual_hbm != None else None
     residual_out_shard_hbm = (
         residual_out_hbm[outer_dim_idx, :] if residual_out_hbm != None else None
@@ -805,10 +1185,11 @@ def _adaln_quant_sharded_kernel(
         tile_info,
         constants,
         in_shard_hbm,
-        mul_hbm,
-        add_hbm,
+        mul_shard_hbm,
+        add_shard_hbm,
         out_shard_hbm,
         residual_hbm=residual_shard_hbm,
-        gate_hbm=gate,
+        gate_hbm=gate_shard,
         residual_out_hbm=residual_out_shard_hbm,
+        row_indices_hbm=row_indices_shard,
     )
