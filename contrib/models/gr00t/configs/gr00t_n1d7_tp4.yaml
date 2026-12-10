@@ -1,0 +1,29 @@
+# GR00T N1.7 (Gr00tN1d7Pipeline) on one Trainium2 chip (4 logical NeuronCores): TP4.
+# The language model and action head are bfloat16; vision_dtype sets the vision tower's precision.
+pipeline: Gr00tN1d7
+async_chunk: false
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-3"
+    engine_args:
+      model_class_name: Gr00tN1d7Pipeline
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+      model_config:
+        vision_dtype: float32
+        embodiment_tag: OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT
+        max_prompt_tokens: 51
+        policy_server_config:
+          image_resolution: [180, 320]
+          needs_session_id: true
+          embodiment_tag: OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT
+          action_horizon: 40
+          action_keys:
+            - eef_9d
+            - gripper_position
+            - joint_position
+          supported_embodiments:
+            - OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT

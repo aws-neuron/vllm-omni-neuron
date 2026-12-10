@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-omni-neuron-contrib-pi05"
+version = "0.1.0"
+description = "pi0.5 robot policy on vLLM-Omni Neuron (contrib model)"
+requires-python = ">=3.11"
+# vllm-omni-neuron (the plugin this extends) comes from the Neuron environment; it is not
+# declared here, so installing this package never replaces the environment's Neuron stack.
+dependencies = []
+
+[project.entry-points."vllm_omni.general_plugins"]
+pi05_neuron = "pi05_neuron:register"
+
+[tool.setuptools]
+packages = ["pi05_neuron"]
+package-dir = { pi05_neuron = "src" }

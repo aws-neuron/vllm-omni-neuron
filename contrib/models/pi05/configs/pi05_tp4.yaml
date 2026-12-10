@@ -1,0 +1,33 @@
+# pi0.5 (Pi05Pipeline) on one Trainium2 chip (4 logical NeuronCores): TP4.
+# The Gemma weights are bfloat16; vision_dtype sets the precision of the SigLIP tower.
+pipeline: pi05
+async_chunk: false
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-3"
+    engine_args:
+      model_class_name: Pi05Pipeline
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+      model_config:
+        vision_dtype: float32
+        num_inference_steps: 10
+        max_cameras: 3
+        image_feature_keys:
+          - observation.images.base_0_rgb
+          - observation.images.left_wrist_0_rgb
+          - observation.images.right_wrist_0_rgb
+        policy_server_config:
+          image_resolution: [224, 224]
+          n_external_cameras: 1
+          needs_wrist_camera: true
+          needs_stereo_camera: false
+          needs_session_id: false
+          action_space: joint_position
+          action_horizon: 50
+          action_dim: 32
+          max_action_dim: 32
+          max_cameras: 3
