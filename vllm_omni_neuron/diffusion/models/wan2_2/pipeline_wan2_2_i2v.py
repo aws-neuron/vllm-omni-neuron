@@ -107,6 +107,12 @@ class NeuronWanI2VPipeline(NeuronCFGParallelMixin, Wan22I2VPipeline):
     _predict_noise_and_generate_cross_attention_kv = (
         NeuronWanPipeline._predict_noise_and_generate_cross_attention_kv
     )
+    _fused_step_tail = staticmethod(NeuronWanPipeline._fused_step_tail)
+    _fused_first_step_tail = staticmethod(NeuronWanPipeline._fused_first_step_tail)
+    _get_compiled_gather_combine = NeuronWanPipeline._get_compiled_gather_combine
+    _defer_cfg_combine = NeuronWanPipeline._defer_cfg_combine
+    _cfg_scale_tensor = NeuronWanPipeline._cfg_scale_tensor
+    _fused_scheduler_step = NeuronWanPipeline._fused_scheduler_step
     compile_text_encoder = NeuronWanPipeline.compile_text_encoder
     compile_transformer = NeuronWanPipeline.compile_transformer
     compile = NeuronWanPipeline.compile
@@ -264,6 +270,11 @@ class NeuronWanI2VPipeline(NeuronCFGParallelMixin, Wan22I2VPipeline):
         generator=None,
     ):
         """Apply the scheduler step with Lite device-queue backpressure."""
+        noise_pred, fused_latents = self._fused_scheduler_step(
+            noise_pred, t, latents, per_request_scheduler
+        )
+        if fused_latents is not None:
+            return fused_latents
         latents = super().scheduler_step_maybe_with_cfg(
             noise_pred,
             t,
