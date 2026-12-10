@@ -74,7 +74,11 @@ from vllm_omni.diffusion.models.ltx2.ltx2_transformer import (
 )
 
 from vllm_omni_neuron import envs
-from vllm_omni_neuron.diffusion.distributed.parallel_state import register_replica_groups
+from vllm_omni_neuron.diffusion.distributed.parallel_state import (
+    cfg_folded_into_cp,
+    get_active_cp_group,
+    register_replica_groups,
+)
 from vllm_omni_neuron.diffusion.models.ltx2.ltx2_precision import ffn_fp8, qkv_fp8
 from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
 
@@ -272,6 +276,8 @@ def _fused_attn1_forward(
     )
 
     cos_h, sin_h = _rope_with_zero(rope, attn, fused["rope_zero"], hidden_states.dtype)
+    # While the CFG replicas are folded into the SP ring, the K/V ring spans the merged groups.
+    groups = fused["folded_groups"] if cfg_folded_into_cp() else fused["groups"]
     if premodulated:
         out = fused_video_self_attention(
             norm_hidden_states,
@@ -280,7 +286,7 @@ def _fused_attn1_forward(
             sin_h,
             None,
             None,
-            fused["groups"],
+            groups,
             gate_skip=True,
         )
     else:
@@ -291,7 +297,7 @@ def _fused_attn1_forward(
             sin_h,
             scale.reshape(1, -1),
             shift.reshape(1, -1),
-            fused["groups"],
+            groups,
         )
     out = out.reshape(hidden_states.shape[0], hidden_states.shape[1], -1)
     kernel_gated = fused["packed"].gate_cols and not premodulated
@@ -357,7 +363,10 @@ def install_fused_self_attention(transformer, stg_blocks: Iterable[int] = ()) ->
         record_kernel_choice("ltx2_video_self_attention", False, device_reason(param))
         return 0
 
-    from vllm_omni_neuron.diffusion.distributed.parallel_state import get_replica_groups
+    from vllm_omni_neuron.diffusion.distributed.parallel_state import (
+        get_folded_cp_replica_groups,
+        get_replica_groups,
+    )
     from vllm_omni_neuron.diffusion.models.ltx2.ltx2_fused_attention import (
         FusedAttentionGroups,
         pack_self_attention,
@@ -373,6 +382,13 @@ def install_fused_self_attention(transformer, stg_blocks: Iterable[int] = ()) ->
     groups = FusedAttentionGroups(
         tp_groups=tp_groups if tp_size > 1 else (),
         sp_groups=sp_groups if sp_size > 1 else (),
+    )
+    # The groups of a phase that folds the CFG replicas into the SP ring (see
+    # fold_cfg_into_cp), or None when this world cannot fold. The ranks of a merged ring
+    # have the same TP rank, so they hold the same packed weights.
+    merged = get_folded_cp_replica_groups(tp_size, sp_size)
+    folded_groups = (
+        FusedAttentionGroups(tp_groups=groups.tp_groups, sp_groups=merged) if merged else None
     )
     skip = set(stg_blocks)
     # The kernel applies the gate from extra QKV columns only with SP and TP. The kernel path
@@ -405,7 +421,12 @@ def install_fused_self_attention(transformer, stg_blocks: Iterable[int] = ()) ->
                 (packed.num_heads, _FUSED_ATTN1_MAX_SQ, packed.d_head // 2),
                 dtype=packed.w_qkv.dtype,
             ).to(device)
-        block._fused_attn1 = {"packed": packed, "groups": groups, "rope_zero": rope_zero}
+        block._fused_attn1 = {
+            "packed": packed,
+            "groups": groups,
+            "folded_groups": folded_groups,
+            "rope_zero": rope_zero,
+        }
         installed += 1
     # The kernel groups must agree with the engine process groups. Otherwise a collective
     # mixes data across groups.
@@ -420,6 +441,14 @@ def install_fused_self_attention(transformer, stg_blocks: Iterable[int] = ()) ->
     agree = (tp_size == 1 or tuple(mine_tp) == engine_tp) and (
         sp_size == 1 or tuple(mine_sp) == engine_sp
     )
+    if merged:
+        # The merged ring must list its members in the order of the nested SP and CFG gather.
+        from vllm_omni.diffusion.distributed.parallel_state import get_cfg_group
+
+        from vllm_omni_neuron.diffusion.distributed.parallel_state import FoldedCPGroup
+
+        engine_folded = tuple(FoldedCPGroup(get_sp_group(), get_cfg_group()).ranks)
+        agree = agree and next((g for g in merged if rank in g), ()) == engine_folded
     logger.debug(
         "[NeuronLTX2][groups] rank %d: engine tp %s sp %s | kernel tp %s sp %s | agree=%s",
         rank,
@@ -527,7 +556,7 @@ def _fused_cross_forward(attn, fused, hidden_q, hidden_kv, q_rope, k_rope, out_g
             k_sqsum_partial=k_sqsum,
             sp_partial=True,
         )
-        out = merge_sp_partials(*partials, get_sp_group())
+        out = merge_sp_partials(*partials, get_active_cp_group())
     else:
         out = fused_audio_cross_attention(
             hidden_q,
@@ -2056,7 +2085,13 @@ class _RopeTableCacheMixin:
         out = super().forward(coords, device=device, out_dtype=out_dtype)
         if not self._ltx2_rope_sharded:
             return out
-        return tuple(sp_shard(t, rope_sp_dim(t), validate=False) for t in out)
+        if not cfg_folded_into_cp():
+            return tuple(sp_shard(t, rope_sp_dim(t), validate=False) for t in out)
+        # Upstream reads the SP group. Take the block of the merged ring index.
+        sp_group = get_active_cp_group()
+        return tuple(
+            t.chunk(sp_group.world_size, dim=rope_sp_dim(t))[sp_group.rank_in_group] for t in out
+        )
 
     def _ltx2_full_tables(self, coords, device=None, out_dtype=None):
         """Return the full tables, with no cache and no SP shard."""

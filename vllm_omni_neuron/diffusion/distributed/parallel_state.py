@@ -233,6 +233,102 @@ def get_tp_replica_groups(tp_size: int, cp_size: int) -> tuple[tuple[int, ...], 
     return get_replica_groups(tp_size, cp_size)[0]
 
 
+# ---------------------------------------------------------------------------
+# CFG replicas folded into the CP ring
+# ---------------------------------------------------------------------------
+#
+# Only TP shards weights: ranks with the same TP rank hold the same weight shard, whatever
+# their CP rank and CFG rank. A denoising phase with one guidance branch gives every CFG
+# replica the same work, so the replicas can extend the CP ring instead: the rank with CFG
+# rank c and CP rank s is member c * cp + s of a ring of cp * cfg members. The rank layout
+# is rank = tp_rank + (cp_rank + cfg_rank * cp) * tp, so the merged rings are the arithmetic
+# CP partition of a (tp, cp * cfg, 1) world, and member k of a ring has merged index k.
+# No process group changes: a ring kernel takes the merged partition as its replica groups,
+# and a torch-level gather over the CP group and then over the CFG group concatenates in
+# merged-index order.
+
+
+class FoldedCPGroup:
+    """The CP group and the CFG group of this rank as one ring of ``cp * cfg`` members.
+
+    Exposes the ``world_size``, ``rank_in_group``, ``ranks`` and ``all_gather`` that the
+    CP code reads from a group coordinator.
+
+    e.g. tp4, cp4, cfg2 on rank 21 (cfg_rank 1, cp_rank 1, tp_rank 1) ->
+    world_size 8, rank_in_group 5, ranks [1,5,9,13,17,21,25,29].
+    """
+
+    def __init__(self, cp_group, cfg_group) -> None:
+        self.cp_group = cp_group
+        self.cfg_group = cfg_group
+        self.world_size = cp_group.world_size * cfg_group.world_size
+        self.rank_in_group = cfg_group.rank_in_group * cp_group.world_size + cp_group.rank_in_group
+        # Each CFG replica holds a translate of this rank's CP group.
+        mine = cfg_group.ranks[cfg_group.rank_in_group]
+        self.ranks = [r + base - mine for base in cfg_group.ranks for r in cp_group.ranks]
+
+    def all_gather(self, input_, dim: int = 0):
+        """Concatenate ``input_`` of every ring member along ``dim``, in merged-index order."""
+        return self.cfg_group.all_gather(self.cp_group.all_gather(input_, dim=dim), dim=dim)
+
+
+# The merged ring of this rank, made by the first fold, and whether it is the active CP
+# layout. One object serves every phase, so a compiled graph that read it keeps its guard.
+_FOLDED_CP_GROUP: FoldedCPGroup | None = None
+_CFG_FOLDED = False
+
+
+def get_folded_cp_replica_groups(tp_size: int, cp_size: int) -> tuple[tuple[int, ...], ...] | None:
+    """Return the merged CP x CFG partition as a tuple-of-tuples of GLOBAL ranks, or None
+    when this world cannot fold its CFG replicas into the CP ring.
+
+    The fold needs CP and CFG both parallel, and the arithmetic groups on both sides: the
+    (tp, cp, cfg) world, whose CP and CFG groups the torch-level gathers use, and the
+    (tp, cp * cfg, 1) world, whose CP partition is the merged one. A physical-mesh layout
+    puts CP and CFG on separate mesh axes, and their union is not a validated ring.
+
+    e.g. tp4, cp4, cfg2 -> [[0,4,8,12,16,20,24,28],[1,5, ...], [2,6, ...], [3,7, ...]].
+    """
+    try:
+        cfg_size = get_classifier_free_guidance_world_size()
+    except AssertionError:
+        cfg_size = 1
+    if (
+        cp_size <= 1
+        or cfg_size <= 1
+        or _supports_physical_mesh(tp_size, cp_size, cfg_size)
+        or _supports_physical_mesh(tp_size, cp_size * cfg_size, 1)
+    ):
+        return None
+    return tuple(tuple(g) for g in _cp_replica_groups(tp_size, cp_size * cfg_size, 1))
+
+
+def fold_cfg_into_cp(active: bool) -> None:
+    """Select the CP layout of the denoising phase that starts: the merged rings (``active``)
+    or the CP groups.
+
+    The caller makes sure that :func:`get_folded_cp_replica_groups` allows the fold, that
+    the phase has one guidance branch, and that every rank holds the same phase input. Call
+    it eagerly on every rank, before the graphs of the phase are traced.
+    """
+    global _FOLDED_CP_GROUP, _CFG_FOLDED
+    if active and _FOLDED_CP_GROUP is None:
+        _FOLDED_CP_GROUP = FoldedCPGroup(get_cp_group(), get_cfg_group())
+    _CFG_FOLDED = bool(active)
+
+
+def cfg_folded_into_cp() -> bool:
+    """True while the CFG replicas are folded into the CP ring (see :func:`fold_cfg_into_cp`)."""
+    return _CFG_FOLDED
+
+
+def get_active_cp_group():
+    """Return the group of the active CP layout: the :class:`FoldedCPGroup` while the CFG
+    replicas are folded in (see :func:`fold_cfg_into_cp`), else the CP group coordinator.
+    """
+    return _FOLDED_CP_GROUP if _CFG_FOLDED else get_cp_group()
+
+
 def _factor_line(
     lines: list[list[int]], n_blocks: int, block_size: int
 ) -> tuple[list[list[int]], list[list[int]]]:
@@ -533,6 +629,7 @@ def initialize_parallel_groups(
     Returns:
         The stamped rank tensors (each group also holds its own).
     """
+    global _FOLDED_CP_GROUP, _CFG_FOLDED
     initialize_model_parallel(
         data_parallel_size=data_parallel_size,
         cfg_parallel_size=cfg_parallel_size,
@@ -546,4 +643,6 @@ def initialize_parallel_groups(
     override_groups_with_physical_mesh(
         tp_size=tensor_parallel_size, cp_size=cp_size, cfg_size=cfg_parallel_size or 1
     )
+    # A merged ring of earlier groups does not apply to the new groups (see fold_cfg_into_cp).
+    _FOLDED_CP_GROUP, _CFG_FOLDED = None, False
     return stamp_rank_tensors(device)

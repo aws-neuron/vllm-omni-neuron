@@ -18,6 +18,13 @@ DiT weight memory on each rank.
 The spatial upsampler runs on the host. Its input is one small latent for each
 request.
 
+The refine phase has one guidance branch, so its DiT call is the same on every CFG rank.
+With ``model_config['fold_cfg_replicas']``, and when the world allows it, the CFG replicas
+join the SP ring for this phase: a rank takes the sequence shard of its merged index
+``cfg_rank * sp_size + sp_rank``, and the K/V ring and the gathers span
+``sp_size * cfg_size`` ranks (see ``fold_cfg_into_cp``). No weight moves, because only TP
+shards the weights.
+
 Example::
 
     python -m vllm_omni_neuron.diffusion.models.ltx2.ltx2_lora_merge --base dev.safetensors \\
@@ -35,9 +42,15 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from vllm_omni_neuron.diffusion.distributed.parallel_state import (
+    fold_cfg_into_cp,
+    get_folded_cp_replica_groups,
+)
+from vllm_omni_neuron.diffusion.models.ltx2.ltx2_transformer import _FUSED_ATTN1_TILE
 from vllm_omni_neuron.diffusion.models.ltx2.pipeline_ltx2 import (
     CKPT_PREFIXES,
     NeuronLTX2Pipeline,
+    _install_rank_free_sp_shard,
     _moves_device,
     _to_without_device,
     iter_prefixed_tensors,
@@ -141,6 +154,9 @@ class NeuronLTX2TwoStagePipeline(NeuronLTX2Pipeline):
         self.refine_transformer: nn.Module | None = None
         self._refine_loaded = False
         self._active_phase_name = None
+        # A phase with one guidance branch runs with the CFG replicas in the SP ring (see
+        # _folds_cfg_replicas). The default is off: each phase keeps the SP groups.
+        self._fold_cfg_replicas = bool(model_config.get("fold_cfg_replicas", False))
 
         from vllm_omni.diffusion.models.ltx2.ltx2_components import (
             _load_ltx_latent_upsampler_single_file,
@@ -278,6 +294,58 @@ class NeuronLTX2TwoStagePipeline(NeuronLTX2Pipeline):
             self._modules["transformer"] = self.refine_transformer
         else:
             self._modules["transformer"] = self.stage_1_transformer
+
+    def _folds_cfg_replicas(self, video: torch.Tensor) -> bool:
+        """Return True when the phase of ``video`` runs with the CFG replicas in the SP ring.
+
+        ``model_config['fold_cfg_replicas']`` turns the fold on. The phase must have one
+        guidance branch. Every rank then holds the same latent, and every CFG replica would
+        run the same DiT call. The world must allow the merged ring (see
+        ``get_folded_cp_replica_groups``), and the video sequence ``[B, S, C]`` must divide
+        by its size. The fold must also keep a shard of the ``attention_ltx2`` kernel at one
+        kernel tile or more. Else the phase keeps the SP groups.
+
+        Example::
+
+            fold_cfg_into_cp(self._folds_cfg_replicas(state.video))
+        """
+        from vllm.distributed import get_tensor_model_parallel_world_size
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+        if not self._fold_cfg_replicas or self.do_classifier_free_guidance:
+            return False
+        sp_size = get_sp_group().world_size
+        merged = get_folded_cp_replica_groups(get_tensor_model_parallel_world_size(), sp_size)
+        seq_len = video.shape[1]
+        if merged is None or seq_len % len(merged[0]):
+            return False
+        return (
+            seq_len // len(merged[0]) >= _FUSED_ATTN1_TILE or seq_len // sp_size < _FUSED_ATTN1_TILE
+        )
+
+    def _denoise_step(
+        self,
+        index: int,
+        timestep: torch.Tensor,
+        state: Any,
+        forward_ctx: Any,
+        denoise_ctx: Any,
+    ) -> Any:
+        """Select the CP layout of the phase at its step 0, then run the step.
+
+        The layout holds for all steps of the phase. The SP hooks, the RoPE cache and the
+        attention kernels of the step read it (see ``fold_cfg_into_cp``).
+
+        Example::
+
+            state = self._denoise_step(i, t, state, forward_ctx, denoise_ctx)
+        """
+        if index == 0:
+            fold = self._folds_cfg_replicas(state.video)
+            if fold:
+                _install_rank_free_sp_shard()
+            fold_cfg_into_cp(fold)
+        return super()._denoise_step(index, timestep, state, forward_ctx, denoise_ctx)
 
     def _spatial_upsample_phase(self, latents: torch.Tensor) -> torch.Tensor:
         """Run the spatial upsampler on the host. Return the result on the input device.

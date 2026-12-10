@@ -229,6 +229,46 @@ def _compiled_fused_guided_step():
     return _compile_once(_fused_guided_step, "ltx2_fused_step_tail")
 
 
+def _fused_plain_step(
+    x_video: torch.Tensor,
+    x_audio: torch.Tensor,
+    dt: torch.Tensor,
+    keep: torch.Tensor | None,
+    step_index: torch.Tensor | None,
+    video: torch.Tensor,
+    audio: torch.Tensor,
+) -> tuple:
+    """Cast the DiT outputs of a step with no guidance and do the Euler update, in one graph.
+
+    ``video`` and ``audio`` are the bf16 velocities of the one DiT call of the step. The
+    math is ``_upcast_fp32``, the ``keep`` product of ``_denoise_step`` (image-to-video)
+    and ``_euler_update``. ``step_index`` acts as in ``_fused_guided_step``: the next
+    latents go into ``x_video`` and ``x_audio`` in place.
+
+    Returns ``(velocity_video, velocity_audio, next_video, next_audio)``.
+
+    Example::
+
+        v_v, v_a, x_v, x_a = _compiled_fused_plain_step()(xv, xa, dt, None, None, pv, pa)
+    """
+    v_video, v_audio = video.to(torch.float32), audio.to(torch.float32)
+    if keep is not None:
+        v_video = v_video * keep.to(v_video.dtype)
+    next_video = _euler_update(x_video, v_video, dt)
+    next_audio = _euler_update(x_audio, v_audio, dt)
+    if step_index is not None:
+        x_video.copy_(next_video)
+        x_audio.copy_(next_audio)
+        step_index.add_(1)
+        next_video, next_audio = x_video, x_audio
+    return v_video, v_audio, next_video, next_audio
+
+
+def _compiled_fused_plain_step():
+    """Return the compiled ``_fused_plain_step``."""
+    return _compile_once(_fused_plain_step, "ltx2_plain_step_tail")
+
+
 _PROFILE_STATE: dict[str, Any] = {"calls": 0, "runtime": None}
 
 
@@ -336,10 +376,10 @@ def _write_step_metrics(steady: float, first: int, last: int) -> None:
 def _defer_steady_barrier(pipe: Any, io: Any) -> bool:
     """True when step 2 can start the steady time without a host wait (see ``_denoise_step``).
 
-    Only the fused step tail takes the deferred step-1 barrier. Thus defer only with the
-    stable DiT I/O, and only when steps 0 and 1 of this phase used the fused step tail.
-    With sequential guidance, or with no guidance in a step or in a phase, the host waits
-    before step 2.
+    Only a fused step tail takes the deferred step-1 barrier. Thus defer only with the
+    stable DiT I/O, and only when steps 0 and 1 of this phase used a fused step tail.
+    With sequential guidance, or with no guidance and no ``plain_step_tail``, the host
+    waits before step 2.
 
     Example::
 
@@ -404,13 +444,11 @@ def _fill_rope_cache(transformer, video_coords, audio_coords) -> None:
     """Compute the RoPE tables of this request once, on the host, and keep them on the device.
 
     The tables keep only the heads of this TP rank, and the video tables keep only the
-    sequence shard of this SP rank. The host takes both slices, so the DiT graph holds no
-    rank offset and one compiled graph serves all ranks.
+    sequence shard of this rank in the active CP layout (see ``fold_cfg_into_cp``). The host
+    takes both slices, so the DiT graph holds no rank offset and one compiled graph serves
+    all ranks.
     """
-    from vllm_omni.diffusion.distributed.parallel_state import (
-        get_sequence_parallel_rank,
-        get_sequence_parallel_world_size,
-    )
+    from vllm_omni_neuron.diffusion.distributed.parallel_state import get_active_cp_group
 
     if not isinstance(video_coords, torch.Tensor) or not isinstance(audio_coords, torch.Tensor):
         return
@@ -419,8 +457,9 @@ def _fill_rope_cache(transformer, video_coords, audio_coords) -> None:
         get_tensor_model_parallel_world_size,
     )
 
-    world = get_sequence_parallel_world_size()
-    rank = get_sequence_parallel_rank() if world > 1 else 0
+    sp_group = get_active_cp_group()
+    world = sp_group.world_size
+    rank = sp_group.rank_in_group if world > 1 else 0
     tp = get_tensor_model_parallel_world_size()
     tp_rank = get_tensor_model_parallel_rank() if tp > 1 else 0
     device = video_coords.device
@@ -492,10 +531,15 @@ def _install_rank_free_sp_shard() -> None:
     and compiles its own DiT graph. With the rank in a device tensor, one graph serves all
     ranks. A shape that does not divide by the SP size keeps the upstream slice.
 
-    This patch applies to the full process. It replaces ``sp_shard`` in the upstream SP hook
-    module. It acts only for a device that has an entry in ``_SP_RANK_ONEHOT``, and only the
-    LTX-2 denoise loop fills it. The first LTX-2 denoise step installs the patch. A second
-    call does nothing.
+    The shard and the gather also follow the active CP layout. While the CFG replicas are
+    folded into the SP ring (see ``fold_cfg_into_cp``), a rank takes the block of its merged
+    ring index, and the gather runs over the merged ring.
+
+    This patch applies to the full process. It replaces ``sp_shard`` and ``sp_gather`` in the
+    upstream SP hook module. The masked sum acts only for a device that has an entry in
+    ``_SP_RANK_ONEHOT``, and only the LTX-2 denoise loop fills it. The first LTX-2 denoise
+    step on Neuron, or the first phase that folds, installs the patch. A second call does
+    nothing.
     """
     global _sp_shard_installed
     if _sp_shard_installed:
@@ -504,20 +548,32 @@ def _install_rank_free_sp_shard() -> None:
     from vllm_omni.diffusion.distributed import sp_sharding
     from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
 
+    from vllm_omni_neuron.diffusion.distributed.parallel_state import (
+        cfg_folded_into_cp,
+        get_active_cp_group,
+    )
+
     upstream = sp_sharding.sp_shard
+    upstream_gather = sp_sharding.sp_gather
 
     def sp_shard(tensor, dim, validate=True):
-        from vllm_omni.diffusion.distributed.parallel_state import (
-            get_sequence_parallel_world_size,
-        )
-
-        world = get_sequence_parallel_world_size()
+        group = get_active_cp_group()
+        world = group.world_size
         onehot = _SP_RANK_ONEHOT.get((world, str(tensor.device)))
-        if world == 1 or onehot is None or tensor.size(dim) % world:
-            return upstream(tensor, dim, validate=validate)
-        return _masked_sp_shard(tensor, dim, onehot)
+        if world > 1 and onehot is not None and tensor.size(dim) % world == 0:
+            return _masked_sp_shard(tensor, dim, onehot)
+        if cfg_folded_into_cp():
+            # Upstream reads the SP group. Take the block of the merged ring index.
+            return tensor.chunk(world, dim=dim)[group.rank_in_group]
+        return upstream(tensor, dim, validate=validate)
+
+    def sp_gather(tensor, dim, validate=True):
+        if cfg_folded_into_cp():
+            return get_active_cp_group().all_gather(tensor, dim=dim)
+        return upstream_gather(tensor, dim, validate=validate)
 
     sp_hooks.sp_shard = sp_shard
+    sp_hooks.sp_gather = sp_gather
 
 
 def _install_sp_split_hook_without_tensor_stash() -> None:
@@ -585,8 +641,10 @@ class _StableDitIO:
     The buffers stay for the next request with the same shapes. Thus the first step of
     that request also uses the rings again. The prompt contexts use ``_persistent_input``
     for the same reason. Only the denoise loop (``_denoise_step``) turns the buffers on.
-    The latents keep their address only in steps that use the fused step tail. Steps of
-    the two-stage refine phase and of sequential CFG get new latents.
+    The latents keep their address only in steps that use a fused step tail:
+    ``_fused_guided_step``, or ``_fused_plain_step`` for a step with no guidance when
+    ``model_config['plain_step_tail']`` is set. The other steps with no guidance (by
+    default the two-stage refine phase) and the steps of sequential CFG get new latents.
 
     Example::
 
@@ -731,18 +789,20 @@ def _stable_io_for(pipe: Any, x: Any, start: bool = False) -> _StableDitIO | Non
 
 
 def _prepare_sp_rank_onehot(device) -> None:
-    """Make the one-hot SP rank vector of this rank on ``device`` (eager, once)."""
-    from vllm_omni.diffusion.distributed.parallel_state import (
-        get_sequence_parallel_rank,
-        get_sequence_parallel_world_size,
-    )
+    """Make the one-hot SP rank vector of this rank on ``device`` (eager, once).
 
-    world = get_sequence_parallel_world_size()
+    The vector has the size of the active CP layout (see ``fold_cfg_into_cp``), and the
+    rank is the index of this rank in it.
+    """
+    from vllm_omni_neuron.diffusion.distributed.parallel_state import get_active_cp_group
+
+    sp_group = get_active_cp_group()
+    world = sp_group.world_size
     key = (world, str(device))
     if world == 1 or key in _SP_RANK_ONEHOT:
         return
     onehot = torch.zeros(world, dtype=torch.float32)
-    onehot[get_sequence_parallel_rank()] = 1.0
+    onehot[sp_group.rank_in_group] = 1.0
     _SP_RANK_ONEHOT[key] = onehot.to(device)
 
 
@@ -2392,6 +2452,8 @@ _PIPELINE_MODEL_CONFIG_KEYS = frozenset(
         "sigma_schedule",
         "refine_checkpoint",
         "latent_upsampler",
+        "plain_step_tail",
+        "fold_cfg_replicas",
     }
 )
 
@@ -2560,6 +2622,9 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
             self._audio_decoder,
             self._image_conditioner,
         )
+        # A step with no guidance uses the fused step tail (see _predict_with_plain_tail).
+        # The default is off: the step runs on the base path.
+        self._plain_step_tail = bool(model_config.get("plain_step_tail", False))
 
         self.transformer = self._build_transformer(checkpoint, od_config)
         self._build_text_stack(gemma_root)
@@ -3253,10 +3318,10 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
         )
         keep = _video_keep_for(self, noise_pred_video)
         if keep is not None and id(noise_pred_video) not in _FUSED_NEXT:
-            # The fused step tail did not run, for example in the refine phase of the
-            # two-stage pipeline, which has no guidance. Keep the conditioned tokens of
-            # image-to-video fixed here. The fused step tail and the x0 combine already give
-            # these tokens a zero velocity.
+            # No fused step tail ran, for example in the refine phase of the two-stage
+            # pipeline without ``plain_step_tail``. Keep the conditioned tokens of
+            # image-to-video fixed here. The fused step tails and the x0 combine already
+            # give these tokens a zero velocity.
             noise_pred_video = noise_pred_video * keep.to(noise_pred_video.dtype)
         latents, audio_latents = self.scheduler_step_maybe_with_cfg(
             (noise_pred_video, noise_pred_audio),
@@ -3652,7 +3717,9 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
         * ``mod`` (modality): skip the a2v and v2a cross-attention (``xmod_skip_mask`` = 0).
 
         Plain CFG (STG and modality off) uses the ``cond`` and ``uncond`` branches only.
-        Without CFG, use the base path, which runs the ``cond`` branch only.
+        Without CFG, run the ``cond`` branch only: on the base path, or with
+        ``model_config['plain_step_tail']`` and the fused step tail of
+        ``_predict_with_plain_tail`` when it applies.
 
         With STG and one branch for each CFG rank, the branches get no STG masks. The
         ``ptb`` branch gets ``stg_skip_blocks``, so its
@@ -3684,6 +3751,10 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
                     "VLLM_NEURON_DISABLE_NKI_KERNELS=1."
                 )
         if not do_true_cfg:
+            if self._plain_step_tail and output_slice is None:
+                fused = self._predict_with_plain_tail(positive_kwargs, true_cfg_scale)
+                if fused is not None:
+                    return fused
             # The mixin's signature has no ``kwargs`` parameter, so do not forward it.
             return super().predict_noise_maybe_with_cfg(
                 do_true_cfg,
@@ -3776,6 +3847,48 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
             cfg_normalize=False,
             output_slice=output_slice,
         )
+
+    def _predict_with_plain_tail(self, positive_kwargs: dict, true_cfg_scale: Any) -> tuple | None:
+        """Run the one DiT call of a step with no guidance, then ``_fused_plain_step``.
+
+        ``model_config['plain_step_tail']`` turns this path on. Return None when
+        ``_fused_tail_meta`` gives no step inputs. The base path then runs the step. The
+        tail updates the latent buffers and the timestep index in place, so the steps of a
+        phase with no guidance (the two-stage refine phase) keep their device addresses
+        (see ``_StableDitIO``).
+
+        Example::
+
+            out = self._predict_with_plain_tail(positive_kwargs, 1.0)
+        """
+        timestep = positive_kwargs.get("timestep")
+        self._guidance_branch_names = ["cond"]
+        self._guidance_state = (
+            positive_kwargs.get("hidden_states"),
+            positive_kwargs.get("audio_hidden_states"),
+            self._step_sigma(timestep) if isinstance(timestep, torch.Tensor) else None,
+        )
+        fused_meta = self._fused_tail_meta(1, true_cfg_scale)
+        if fused_meta is None:
+            return None
+        _, x_video, x_audio, _, dt = fused_meta
+        self._set_transformer_do_true_cfg(False)
+        self._raw_dit_output = True
+        try:
+            # The base path stamps the DiT call as the positive branch. Keep the stamp.
+            video, audio = self._predict_noise_for_cfg_branch("positive", positive_kwargs)
+        finally:
+            self._raw_dit_output = False
+        if video.shape != x_video.shape or audio.shape != x_audio.shape:
+            # The fused tail does not apply. Give fp32 predictions to the separate graphs.
+            return (_upcast_fp32(video), _upcast_fp32(audio))
+        _FUSED_NEXT.clear()
+        io = _stable_io_for(self, x_video)
+        step_index = io.step_index if io is not None and io.owns(x_video, x_audio) else None
+        tail = _compiled_fused_plain_step()(
+            x_video, x_audio, dt, _video_keep_for(self, x_video), step_index, video, audio
+        )
+        return self._queue_fused_tail(tail, step_index, io)
 
     def _fused_tail_meta(self, n_branches: int, true_cfg_scale: Any) -> tuple | None:
         """Return the inputs of the fused step tail, or None when the step must not use it.
@@ -3903,7 +4016,7 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
             io = _stable_io_for(self, x_video)
             # Update the latent buffers and the timestep index in place (see _StableDitIO).
             step_index = io.step_index if io is not None and io.owns(x_video, x_audio) else None
-            v_video, v_audio, next_video, next_audio = _compiled_fused_guided_step()(
+            tail = _compiled_fused_guided_step()(
                 (n_branches, cfg_world_size, n_elems) + meta,
                 x_video,
                 x_audio,
@@ -3913,27 +4026,7 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
                 step_index,
                 *flat,
             )
-            if step_index is not None:
-                io.host_step += 1
-            # _defer_steady_barrier reads this count at step 2.
-            self._fused_tail_steps = getattr(self, "_fused_tail_steps", 0) + 1
-            _FUSED_NEXT[id(v_video)] = (v_video, next_video)
-            _FUSED_NEXT[id(v_audio)] = (v_audio, next_audio)
-            if getattr(self, "_inflight_latents", None) is None:
-                self._inflight_latents = collections.deque()
-            # Wait on a new tensor of this step. A wait on the latent buffer waits for the
-            # last step in the queue.
-            self._inflight_latents.append(v_audio if step_index is not None else next_video)
-            pending = getattr(self, "_steady_barrier_pending", None)
-            if pending is not None and len(self._inflight_latents) > 1:
-                # Step 2 is in the queue now. Wait for step 1 and start the steady step time
-                # (see _denoise_step). The device runs step 2 directly after step 1.
-                self._inflight_latents[-2].flatten()[0].cpu()
-                self._step_marks[pending] = time.perf_counter()
-                self._inflight_wait = 0.0
-                self._steady_barrier_pending = None
-            _mark_phase("combine", result=(v_video, v_audio))
-            return (v_video, v_audio)
+            return self._queue_fused_tail(tail, step_index, io)
         parts = _compiled_cfg_gather()(*flat)
         _mark_phase("gather", result=parts)
         final = [
@@ -3943,6 +4036,39 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
         combined = self.combine_multi_branch_cfg_noise(final, true_cfg_scale, cfg_normalize)
         _mark_phase("combine", result=combined)
         return combined
+
+    def _queue_fused_tail(self, tail: tuple, step_index: torch.Tensor | None, io: Any) -> tuple:
+        """Record the result of a fused step tail for the scheduler step and the step timing.
+
+        ``tail`` is ``(velocity_video, velocity_audio, next_video, next_audio)``. The
+        scheduler step takes the next latents from ``_FUSED_NEXT``. Return the velocities.
+
+        Example::
+
+            return self._queue_fused_tail(tail, step_index, io)
+        """
+        v_video, v_audio, next_video, next_audio = tail
+        if step_index is not None:
+            io.host_step += 1
+        # _defer_steady_barrier reads this count at step 2.
+        self._fused_tail_steps = getattr(self, "_fused_tail_steps", 0) + 1
+        _FUSED_NEXT[id(v_video)] = (v_video, next_video)
+        _FUSED_NEXT[id(v_audio)] = (v_audio, next_audio)
+        if getattr(self, "_inflight_latents", None) is None:
+            self._inflight_latents = collections.deque()
+        # Wait on a new tensor of this step. A wait on the latent buffer waits for the
+        # last step in the queue.
+        self._inflight_latents.append(v_audio if step_index is not None else next_video)
+        pending = getattr(self, "_steady_barrier_pending", None)
+        if pending is not None and len(self._inflight_latents) > 1:
+            # Step 2 is in the queue now. Wait for step 1 and start the steady step time
+            # (see _denoise_step). The device runs step 2 directly after step 1.
+            self._inflight_latents[-2].flatten()[0].cpu()
+            self._step_marks[pending] = time.perf_counter()
+            self._inflight_wait = 0.0
+            self._steady_barrier_pending = None
+        _mark_phase("combine", result=(v_video, v_audio))
+        return (v_video, v_audio)
 
     def combine_multi_branch_cfg_noise(self, predictions, true_cfg_scale, cfg_normalize=False):
         """Combine the guidance branches with the reference guider formula.
