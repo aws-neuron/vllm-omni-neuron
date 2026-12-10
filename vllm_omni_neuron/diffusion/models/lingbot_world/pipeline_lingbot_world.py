@@ -13,13 +13,14 @@ describes the chunk loop and the ENCODE / DECODE overlap.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, ClassVar
 
 import numpy as np
@@ -129,6 +130,9 @@ class LingBotNeuronConfig:
     max_inflight: int = DEFAULT_MAX_INFLIGHT  # lingbot_max_inflight
     aux: dict = field(default_factory=lambda: dict(DEFAULT_AUX))  # lingbot_aux
     timing_file: str | None = None  # lingbot_timing_file: per-chunk timing rows (JSON lines)
+    # Live camera interaction (a session without a camera action script or trajectory):
+    decode_before_commit: bool = False  # lingbot_decode_before_commit
+    camera_lookahead: bool = False  # lingbot_camera_lookahead
 
     @classmethod
     def from_model_config(cls, model_config: dict) -> LingBotNeuronConfig:
@@ -143,6 +147,8 @@ class LingBotNeuronConfig:
             max_inflight=int(model_config.get("lingbot_max_inflight", DEFAULT_MAX_INFLIGHT)),
             aux={**DEFAULT_AUX, **dict(model_config.get("lingbot_aux") or {})},
             timing_file=model_config.get("lingbot_timing_file"),
+            decode_before_commit=bool(model_config.get("lingbot_decode_before_commit", False)),
+            camera_lookahead=bool(model_config.get("lingbot_camera_lookahead", False)),
         )
 
 
@@ -158,6 +164,14 @@ class _StartedChunk:
 
 
 @dataclass
+class _CameraLookahead:
+    """A live chunk's camera, evaluated before its chunk-boundary interaction apply."""
+
+    absolute: torch.Tensor  # the boundary's absolute poses on a snapshot of the camera session
+    anchor: CameraTrajectory | None  # the camera tail before the chunk
+
+
+@dataclass
 class _NeuronLingBotSession:
     """Model-owned per-session state (the attention history belongs to the runner's KV pool)."""
 
@@ -165,6 +179,9 @@ class _NeuronLingBotSession:
     prefetched: dict[int, Any] = field(default_factory=dict)  # chunk -> launched ChunkPrep
     # chunk -> its first denoise steps, launched by the previous chunk's post_decode.
     started: dict[int, _StartedChunk] = field(default_factory=dict)
+    # chunk -> the camera its prep was launched on ahead of its boundary, which has to apply
+    # exactly these poses for the launches to be kept (prepare_next_chunk).
+    lookahead: dict[int, _CameraLookahead] = field(default_factory=dict)
 
 
 class NeuronLingBotWorldPipeline(
@@ -268,6 +285,8 @@ class NeuronLingBotWorldPipeline(
         self._text_kv_cache: OrderedDict = OrderedDict()
         self._kv_views: tuple[torch.Tensor, ...] | None = None
         self._max_inflight = config.max_inflight
+        self._decode_before_commit = config.decode_before_commit
+        self._camera_lookahead = config.camera_lookahead
         self._role_world = None
         if self.stage_role == DiffusionStageRole.FULL:
             from vllm_omni_neuron.diffusion.models.lingbot_world.role_workers import role_world
@@ -339,6 +358,7 @@ class NeuronLingBotWorldPipeline(
                 frames_per_chunk=self._frames_per_chunk,
                 compile_graphs=self._compile_graphs,
                 max_inflight=self._max_inflight,
+                last_update_graph=self._decode_before_commit,
             )
             if self._kv_views is not None:
                 self._runtime.bind_kv_cache(self._kv_views)
@@ -661,9 +681,10 @@ class NeuronLingBotWorldPipeline(
             )
         return image.unsqueeze(2)
 
-    def _chunk_camera(self, state, chunk: int):
+    def _chunk_camera(self, state, chunk: int, absolute: torch.Tensor | None = None):
         """Prepared camera of ``chunk`` (upstream ``_prepare_next_chunk``'s camera branches):
-        ``(poses, intrinsics, tail, pitch)``."""
+        ``(poses, intrinsics, tail, pitch)``. ``absolute``: a live chunk's absolute poses when
+        they are not the camera session's last boundary apply (:meth:`_look_ahead`)."""
         extra = state.extra
         inputs = extra["inputs"]
         frames = self._frames_per_chunk
@@ -710,14 +731,15 @@ class NeuronLingBotWorldPipeline(
         if self._interaction_coordinator is not None and self._interaction_coordinator.has_modality(
             "camera"
         ):
-            if (
-                not isinstance(camera_session, CameraSession)
-                or camera_session.last_absolute_poses is None
-            ):
-                raise RuntimeError(
-                    "LingBot camera interaction requires apply_interaction_at_chunk_boundary before prepare_next_chunk."
-                )
-            absolute = camera_session.last_absolute_poses
+            if absolute is None:
+                if (
+                    not isinstance(camera_session, CameraSession)
+                    or camera_session.last_absolute_poses is None
+                ):
+                    raise RuntimeError(
+                        "LingBot camera interaction requires apply_interaction_at_chunk_boundary before prepare_next_chunk."
+                    )
+                absolute = camera_session.last_absolute_poses
             if int(absolute.shape[0]) != frames:
                 raise ValueError(
                     "camera interaction must produce exactly one pose per latent frame; "
@@ -748,13 +770,54 @@ class NeuronLingBotWorldPipeline(
         session = state.interaction_sessions.get("camera")
         return not (isinstance(session, CameraSession) and session.has_received_input)
 
-    def _launch_chunk(self, state, chunk: int):
+    def _look_ahead(self, state, chunk: int) -> _CameraLookahead | None:
+        """``chunk``'s live camera before its chunk-boundary interaction apply (``None``: not
+        evaluated ahead).
+
+        Without playback pacing the runner applies the boundary right after ``post_decode``, in
+        the same step call, and interaction events reach the camera session only between step
+        calls: the poses the boundary will apply are a function of the session as it is now.
+        Upstream's camera handler advances the session it is given, so it runs on a snapshot,
+        at the chunk it is evaluated for; :meth:`_settle_lookahead` then requires the real
+        apply to give the same poses. A paced boundary takes its window from the engine at the
+        boundary and is not evaluated ahead.
+        """
+        extra = state.extra
+        coordinator = self._interaction_coordinator
+        camera = state.interaction_sessions.get("camera")
+        if (
+            not self._camera_lookahead
+            or getattr(state.sampling, "streaming_buffer_seconds", None) is not None
+            or extra.get("camera_action_script") is not None
+            or extra.get("trajectory_poses") is not None
+            or coordinator is None
+            or not coordinator.has_modality("camera")
+            or not isinstance(camera, CameraSession)
+        ):
+            return None
+        with camera.lock:
+            timeline = {f.name: getattr(camera, f.name) for f in fields(camera) if f.name != "lock"}
+            snapshot = type(camera)(**copy.deepcopy(timeline))
+        ahead = replace(state, chunk_index=chunk, interaction_sessions={"camera": snapshot})
+        media = self.peek_chunk_media(ahead)
+        coordinator.get_handler("camera").apply_at_chunk_boundary(
+            ahead,
+            # The same on every rank; the handler only keeps it as the session's last boundary.
+            boundary_at=camera.last_boundary_at or 0.0,
+            chunk_index=chunk,
+            num_media_frames=media.num_media_frames,
+            fps=media.fps,
+            num_latent_frames=media.num_latent_frames,
+        )
+        return _CameraLookahead(snapshot.last_absolute_poses, extra.get("camera_tail"))
+
+    def _launch_chunk(self, state, chunk: int, absolute: torch.Tensor | None = None):
         """Host prep of ``chunk`` (camera, condition, noise) and its prep-graph launch."""
         extra = state.extra
         generator = getattr(state.sampling, "generator", None)
         if not isinstance(generator, torch.Generator):
             raise ValueError("LingBot World requires the runner-provided torch.Generator.")
-        poses, intrinsics, extra["camera_tail"], pitch = self._chunk_camera(state, chunk)
+        poses, intrinsics, extra["camera_tail"], pitch = self._chunk_camera(state, chunk, absolute)
         if pitch is not None:
             extra["camera_pitch"] = pitch
         t0 = time.perf_counter()
@@ -784,6 +847,9 @@ class NeuronLingBotWorldPipeline(
         session = self._ar_sessions[state.request_id]
         if session.next_chunk_index != state.chunk_index:
             raise ValueError("LingBot condition chunks must be contiguous within the session.")
+        ahead = session.lookahead.pop(state.chunk_index, None)
+        if ahead is not None:
+            self._settle_lookahead(state, session, ahead)
         started = session.started.pop(state.chunk_index, None)
         if started is not None:
             prep, chunk_started = started.prep, started.started
@@ -807,6 +873,39 @@ class NeuronLingBotWorldPipeline(
             state.extra["x_t"], state.extra["flow"] = started.x_t, started.flow
         else:
             state.extra["x_t"], state.extra["flow"] = None, None
+
+    def _settle_lookahead(self, state, session, ahead: _CameraLookahead) -> None:
+        """Keep the chunk launched on ``ahead`` only if its boundary applied exactly those poses.
+
+        Otherwise its launches are dropped and its prep graph is launched again on the applied
+        camera, from the camera tail before the chunk, with the chunk's own noise and condition
+        (the prep's device tensors). The dropped denoise passes wrote nothing to the pool; they
+        cannot be recalled from the device queue, so they are waited out first and the chunk
+        then starts as one that was not launched ahead.
+        """
+        extra = state.extra
+        chunk = state.chunk_index
+        camera = state.interaction_sessions.get("camera")
+        applied = camera.last_absolute_poses if isinstance(camera, CameraSession) else None
+        extra["camera_ahead"] = applied is not None and torch.equal(ahead.absolute, applied)
+        if extra["camera_ahead"]:
+            return
+        if is_output_rank():
+            logger.warning(
+                "LingBot %s chunk %d: the chunk-boundary camera differs from the one evaluated "
+                "ahead; relaunching the chunk",
+                state.request_id,
+                chunk,
+            )
+        started = session.started.pop(chunk, None)
+        prep = started.prep if started is not None else session.prefetched.pop(chunk)
+        if started is not None and started.flow is not None:
+            self.runtime.synchronize(started.flow)
+        extra["camera_tail"] = ahead.anchor
+        poses, intrinsics, extra["camera_tail"], _ = self._chunk_camera(state, chunk)
+        relaunched = self.runtime.relaunch_prep(prep, poses=poses, intrinsics=intrinsics)
+        relaunched.condition_ms = prep.condition_ms
+        session.prefetched[chunk] = relaunched
 
     def _history(self, *, commit: bool):
         """One pass's contexts and paged inputs (probe: ``commit=False``; the commit pass)."""
@@ -862,21 +961,53 @@ class NeuronLingBotWorldPipeline(
         state.step_index = state.step_in_chunk
 
     def _commit_chunk(self, state) -> torch.Tensor:
-        """Launch the commit pass (in-kernel write); returns the graph's sync handle."""
+        """Launch the commit pass (in-kernel write); returns the graph's sync handle.
+
+        With the clean latent already in ``extra["x0"]`` (:meth:`_launch_clean_latent`) the
+        pass takes it as it is; otherwise it applies the last step's update and returns it.
+        """
         extra = state.extra
         # Upstream allocates the chunk's blocks here; the kernel writes them via the indices.
         ctxs, paged = self._history(commit=True)
         extra["ctxs"], extra["paged"] = ctxs, paged
-        done, extra["x0"] = self.runtime.launch_commit(
-            extra["prep"],
-            paged,
-            extra["text_kv"],
-            extra["constants"],
-            extra.pop("x_t"),
-            extra.pop("flow"),
+        inputs = (extra["x0"],) if "x0" in extra else (extra.pop("x_t"), extra.pop("flow"))
+        done, x0 = self.runtime.launch_commit(
+            extra["prep"], paged, extra["text_kv"], extra["constants"], *inputs
         )
+        extra.setdefault("x0", x0)
         ctxs[0].forward_ctx.mark_written_in_kernel()
         return done
+
+    def _launch_clean_latent(self, state) -> torch.Tensor:
+        """Launch the last step's update alone; returns the clean latent (``extra["x0"]``)."""
+        extra = state.extra
+        extra["x0"] = self.runtime.launch_last_update(
+            extra["prep"], extra["constants"], extra.pop("x_t"), extra.pop("flow")
+        )
+        return extra["x0"]
+
+    def _submit_latents(self, state, chunk: int, x0: torch.Tensor, *, last: bool) -> dict:
+        """Hand the chunk's clean latent on: to DECODE (rank 0), or in latent mode as the
+        step's payload, which is returned."""
+        if state.extra["inputs"].output_type == "latent":
+            return {"latents": x0.cpu()}
+        if is_output_rank():
+            with fatal_on_output_rank("the decode submit"):
+                mean, std = self._vae_latent_stats(x0.new_zeros(1, device="cpu"))
+                vae_latents = (x0.cpu() * std + mean).to(torch.bfloat16)
+                self._require_aux().submit_latents(state.request_id, chunk, vae_latents, last=last)
+        return {}
+
+    def _prefetch_chunk(self, state, session, chunk: int) -> None:
+        """Launch ``chunk``'s prep before its chunk-boundary interaction apply, when its camera
+        is fixed by then: a script or a trajectory, or a live camera evaluated ahead."""
+        absolute = None
+        if not self._camera_known_ahead(state):
+            ahead = self._look_ahead(state, chunk)
+            if ahead is None:
+                return
+            session.lookahead[chunk], absolute = ahead, ahead.absolute
+        session.prefetched[chunk] = self._launch_chunk(state, chunk, absolute)
 
     def post_decode(self, state, **kwargs: Any) -> DiffusionOutput:
         del kwargs
@@ -884,40 +1015,53 @@ class NeuronLingBotWorldPipeline(
         extra = state.extra
         session = self._ar_sessions[state.request_id]
         chunk = state.chunk_index
-        done = self._commit_chunk(state)
         last = chunk + 1 >= state.total_chunks
+        # A live camera's chunk goes to DECODE before its commit pass: the decode needs only
+        # the clean latent and the commit serves the next chunk, so the two overlap instead of
+        # running one after the other. With a script or a trajectory the decode already
+        # overlaps the next chunk's passes, and the commit pass applies the last update itself.
+        decode_first = self._decode_before_commit and not self._camera_known_ahead(state)
+        if decode_first:
+            x0 = self._launch_clean_latent(state)
+        else:
+            done = self._commit_chunk(state)
         # Prefetch: the next chunk's host prep and prep graph overlap this chunk's device work
         # when its camera does not wait on a chunk-boundary interaction.
-        if not last and self._camera_known_ahead(state):
-            session.prefetched[chunk + 1] = self._launch_chunk(state, chunk + 1)
+        if not last:
+            self._prefetch_chunk(state, session, chunk + 1)
+        row = {"chunk": chunk}
         t_sync = time.perf_counter()
-        self.runtime.synchronize(done)  # the chunk's one host sync
+        if decode_first:
+            self.runtime.synchronize(x0)
+            row["latent_wait_ms"] = _ms(t_sync)
+            # The commit is launched after the latent's host copy, so that no host read runs
+            # under it, and after the decode it overlaps has started.
+            payload = self._submit_latents(state, chunk, x0, last=last)
+            done = self._commit_chunk(state)
+        self.runtime.synchronize(done)  # the chunk's one host sync (decode_first: its second)
         dit_wait_ms = _ms(t_sync)
         self._ar_diffusion_kv_state.commit_paged_context(self._AR_BRANCH)
         x0 = extra.pop("x0")
-        inputs = extra["inputs"]
-        payload: dict[str, Any] = {}
-        decoding = inputs.output_type != "latent" and is_output_rank()
-        if inputs.output_type == "latent":
-            payload = {"latents": x0.cpu()}
-        elif decoding:
-            with fatal_on_output_rank("the decode submit"):
-                mean, std = self._vae_latent_stats(x0.new_zeros(1, device="cpu"))
-                vae_latents = (x0.cpu() * std + mean).to(torch.bfloat16)
-                self._require_aux().submit_latents(state.request_id, chunk, vae_latents, last=last)
+        if not decode_first:
+            payload = self._submit_latents(state, chunk, x0, last=last)
+        decoding = extra["inputs"].output_type != "latent" and is_output_rank()
         # Early emission: start the next chunk's DiT before waiting for this chunk's decode, so
         # this step returns this chunk's pixels (one decode after its DiT, not one DiT period).
-        # Needs the next chunk's prep already launched (its camera known ahead).
+        # Needs the next chunk's prep already launched (its camera known or evaluated ahead).
         early_steps = 0
         if not last and chunk + 1 in session.prefetched:
             early_steps = self._start_next_chunk(state, session, chunk + 1)
-        row = {"chunk": chunk, "steady": bool(extra["paged"].history_full)}
+        row["steady"] = bool(extra["paged"].history_full)
+        if "camera_ahead" in extra:
+            # Whether this chunk's boundary applied the camera it was launched on ahead.
+            row["camera_ahead"] = extra.pop("camera_ahead")
         if decoding:
             aux = self._require_aux()
             # Every step returns frames (the realtime video endpoint rejects a chunk output
             # without video): this chunk's own, after its decode. With the next chunk's first
-            # steps launched above, the decode overlaps them; otherwise (a live camera: the next
-            # chunk's camera is set at its boundary) the decode follows the DiT serially.
+            # steps launched above, the decode overlaps them; otherwise (a live camera whose
+            # next chunk waits for its boundary) the decode overlaps this chunk's commit pass
+            # (decode_first) or follows the DiT serially.
             t0 = time.perf_counter()
             with fatal_on_output_rank("the decode"):
                 frames = [
@@ -993,9 +1137,10 @@ class NeuronLingBotWorldPipeline(
                 f.write(json.dumps({"request_id": request_id, **row}) + "\n")
 
     def _chunk_media_frame_count(self, state, *, block_frames: int) -> int:
-        session = self._ar_sessions.get(state.request_id)
+        # By the state's chunk (the session's next chunk between step calls), so that a state
+        # at another chunk gets that chunk's count (_look_ahead).
         temporal = self.vae_scale_factor_temporal
-        if session is not None and session.next_chunk_index > 0:
+        if state.chunk_index > 0:
             return block_frames * temporal
         return (block_frames - 1) * temporal + 1
 

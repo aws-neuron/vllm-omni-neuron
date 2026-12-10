@@ -34,16 +34,22 @@ What is fixed (no switches):
   commit pass applies the last step's update and returns the clean latent. Launches are bounded
   (:attr:`LingBotDiTRuntime.max_inflight`): the runtime's execution queue overflows at ~10.
 
+One switch, ``last_update_graph`` (off by default): the last step's update as its own graph
+(:meth:`LingBotDiTRuntime.launch_last_update`). The commit pass serves the next chunk, while the
+chunk's output needs only the clean latent, which the fourth denoise pass determines. With the
+update alone a caller syncs on the clean latent and hands it on, then launches the same commit
+graph on it with the first pass's identity scalars (a second host sync per chunk).
+
 Graphs (per resolution; shared by every chunk and every session): text K/V, chunk prep, denoise
 step and commit, plus the steady-state twins of the last two (:meth:`LingBotDiTRuntime.graph_for`)
--- 6 in total.
+-- 6 in total, and the last-update graph when it is on.
 """
 
 from __future__ import annotations
 
 import collections
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -106,6 +112,24 @@ def _step_scalars(timesteps: Sequence[float]) -> torch.Tensor:
     return torch.tensor(rows, dtype=torch.float32)
 
 
+def _sampler_update(x_prev, flow_prev, noise, step):
+    """The DMD update of one step (see :class:`_Pass`): fp32 ``x_t`` from the previous latent
+    and flow, the re-noise draw and the ``[3]`` step scalars."""
+    return step[1] * (x_prev - step[0] * flow_prev.float()) + step[2] * noise
+
+
+class _Update(nn.Module):
+    """The sampler update of :class:`_Pass` alone, with no DiT pass after it.
+
+    With the last step's scalars it returns the clean latent ``x0``. A pass that then takes
+    ``x0`` with a zero flow and the first pass's ``[0, 1, 0]`` computes
+    ``1 * (x0 - 0 * 0) + 0 * noise``, which is ``x0`` again.
+    """
+
+    def forward(self, x_prev, flow_prev, noise, step):
+        return _sampler_update(x_prev, flow_prev, noise, step)
+
+
 class _Prep(nn.Module):
     """``(cos, sin, *camera_modulation)`` of one chunk from its small per-chunk tensors."""
 
@@ -150,7 +174,7 @@ class _Pass(nn.Module):
     def forward(self, x_prev, flow_prev, noise, step, condition, temb, cos, sin, *rest):
         from vllm_omni_neuron.diffusion.attention.paged_attention import PagedAttentionInputs
 
-        x_t = step[1] * (x_prev - step[0] * flow_prev.float()) + step[2] * noise
+        x_t = _sampler_update(x_prev, flow_prev, noise, step)
         hidden = torch.cat((x_t, condition), 1).to(torch.bfloat16)
         layers = self.model.num_layers
         block_table, bounds, rest = rest[0], rest[1], rest[2:]
@@ -222,6 +246,7 @@ class LingBotDiTRuntime:
         compiler_args: Sequence[str] = DIT_COMPILER_ARGS,
         max_inflight: int = DEFAULT_MAX_INFLIGHT,
         steady_graphs: bool = True,
+        last_update_graph: bool = False,
     ) -> None:
         if max_inflight < 2:
             raise ValueError("max_inflight must be at least 2")
@@ -234,6 +259,8 @@ class LingBotDiTRuntime:
         self.max_inflight = max_inflight
         # Steady-state twins of the pass graphs (2 more graphs; see graph_for).
         self.steady_graphs = bool(steady_graphs)
+        # The last step's update as its own graph (1 more graph; see launch_last_update).
+        self.last_update_graph = bool(last_update_graph)
         self._kv: tuple[torch.Tensor, ...] | None = None
         self._opts = None
         if compile_graphs:
@@ -292,6 +319,8 @@ class LingBotDiTRuntime:
             keys.append((kind, num_history_blocks))
             if self.steady_graphs:
                 keys.append((kind, num_history_blocks, "steady"))
+        if self.last_update_graph:
+            keys.append("update")
         return keys
 
     @staticmethod
@@ -428,12 +457,7 @@ class LingBotDiTRuntime:
         """
         if noise.shape[0] < 1:
             raise ValueError("noise needs the initial latent draw")
-        params = camera_ray_params(poses, intrinsics).to(self.device)
-        rope_t = lingbot_rope_temporal_factors(self.frames_per_chunk, start_frame=start_frame)
-        rope_t = rope_t.to(self.device)
-        out = self._launch(
-            self._graph("prep", lambda: _Prep(self.model)), params, rope_t, *self._rope_hw
-        )
+        out = self._launch_prep_graph(start_frame, poses, intrinsics)
         return ChunkPrep(
             start_frame=start_frame,
             cos=out[0],
@@ -444,8 +468,28 @@ class LingBotDiTRuntime:
             noises=tuple(noise[k].float().to(self.device) for k in range(1, noise.shape[0])),
         )
 
+    def relaunch_prep(
+        self, prep: ChunkPrep, *, poses: torch.Tensor, intrinsics: torch.Tensor
+    ) -> ChunkPrep:
+        """Launch ``prep``'s prep graph again on another camera (no sync).
+
+        The chunk's initial latent, re-noise draws and condition are camera-independent: the
+        returned prep keeps ``prep``'s device tensors of them.
+        """
+        out = self._launch_prep_graph(prep.start_frame, poses, intrinsics)
+        return replace(prep, cos=out[0], sin=out[1], camera_modulation=tuple(out[2:]))
+
+    def _launch_prep_graph(self, start_frame: int, poses: torch.Tensor, intrinsics: torch.Tensor):
+        params = camera_ray_params(poses, intrinsics).to(self.device)
+        rope_t = lingbot_rope_temporal_factors(self.frames_per_chunk, start_frame=start_frame)
+        rope_t = rope_t.to(self.device)
+        return self._launch(
+            self._graph("prep", lambda: _Prep(self.model)), params, rope_t, *self._rope_hw
+        )
+
     def _zero_flow(self, like: torch.Tensor) -> torch.Tensor:
-        """The first pass's ``flow_prev`` (bf16 zeros; never written, shared by every chunk)."""
+        """The ``flow_prev`` of a pass that takes its latent as it is: the first pass, and a
+        commit on the clean latent (bf16 zeros; never written, shared by every chunk)."""
         zero = self._zero_flows.get(tuple(like.shape))
         if zero is None:
             zero = torch.zeros(like.shape, dtype=torch.bfloat16).to(self.device)
@@ -543,9 +587,10 @@ class LingBotDiTRuntime:
                 f"must be multiples of the block size {block} for the attention_cte path"
             )
 
-    def _launch_pass(self, graph, prep, paged, text_kv, constants, k, x_prev, flow_prev):
+    def _launch_pass(self, graph, prep, paged, text_kv, constants, k, x_prev, flow_prev, step=None):
         self.check_paged_plan(paged)
-        noise, step = self._update_inputs(prep, constants, k)
+        noise, update = self._update_inputs(prep, constants, k)
+        step = update if step is None else step
         return self._launch(
             graph,
             x_prev,
@@ -570,14 +615,32 @@ class LingBotDiTRuntime:
         graph = self.graph_for("denoise", paged)
         return self._launch_pass(graph, prep, paged, text_kv, constants, k, x_prev, flow_prev)
 
-    def launch_commit(self, prep, paged, text_kv, constants, x_prev, flow_prev):
+    def launch_last_update(self, prep, constants, x_prev, flow_prev):
+        """Enqueue the last step's update alone (``last_update_graph``); returns the clean
+        latent ``x0`` (device fp32), which :meth:`launch_commit` then takes without a flow."""
+        if not self.last_update_graph:
+            raise RuntimeError("the last-update graph is off (last_update_graph)")
+        noise, step = self._update_inputs(prep, constants, len(constants.coefficients))
+        return self._launch(self._graph("update", _Update), x_prev, flow_prev, noise, step)
+
+    def launch_commit(self, prep, paged, text_kv, constants, x_prev, flow_prev=None):
         """Enqueue the commit pass after the last step's update (writes the chunk's K/V into the
-        pool); returns ``(done, x0)``: the sync handle and the clean latent (device fp32)."""
+        pool); returns ``(done, x0)``: the sync handle and the clean latent (device fp32).
+
+        ``flow_prev=None``: ``x_prev`` is the clean latent already
+        (:meth:`launch_last_update`), and the pass takes it as the first pass takes the initial
+        latent (a zero flow and ``[0, 1, 0]``).
+        """
         if not paged.commit:
             raise RuntimeError("the commit pass needs a committing context (update indices)")
         graph = self.graph_for("commit", paged)
         steps = len(constants.coefficients)
-        return self._launch_pass(graph, prep, paged, text_kv, constants, steps, x_prev, flow_prev)
+        step = None
+        if flow_prev is None:
+            flow_prev, step = self._zero_flow(x_prev), constants.first_pass
+        return self._launch_pass(
+            graph, prep, paged, text_kv, constants, steps, x_prev, flow_prev, step
+        )
 
     def run_chunk(
         self,
@@ -591,7 +654,9 @@ class LingBotDiTRuntime:
         ``paged_for(commit: bool)`` returns the next pass's paged inputs; it is called before
         every pass (4 denoise steps, then the commit). Returns ``(x0, done)``: the clean latent
         (device fp32, the commit graph's ``out[1]``) and the commit graph's sync handle
-        (``out[0]``); :meth:`synchronize` on either one is the chunk's one host sync.
+        (``out[0]``); :meth:`synchronize` on either one is the chunk's one host sync. With
+        ``last_update_graph`` the last step's update is launched alone before the commit, so
+        ``x0`` is that graph's output and :meth:`synchronize` on ``done`` covers both.
         """
         steps = len(constants.coefficients)
         if len(prep.noises) < steps - 1:
@@ -601,7 +666,11 @@ class LingBotDiTRuntime:
             flow, x_t = self.launch_denoise(
                 prep, paged_for(False), text_kv, constants, k, x_t, flow
             )
-        done, x0 = self.launch_commit(prep, paged_for(True), text_kv, constants, x_t, flow)
+        if self.last_update_graph:
+            x0 = self.launch_last_update(prep, constants, x_t, flow)
+            done, _ = self.launch_commit(prep, paged_for(True), text_kv, constants, x0)
+        else:
+            done, x0 = self.launch_commit(prep, paged_for(True), text_kv, constants, x_t, flow)
         return x0, done
 
 
