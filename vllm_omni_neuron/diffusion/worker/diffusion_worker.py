@@ -64,6 +64,25 @@ def _pack_output_without_d2h_stream() -> None:
 _pack_output_without_d2h_stream()
 
 
+def _skip_cuda_memory_probe() -> None:
+    """Make the upstream worker's NVML probe of this process's GPU memory report nothing.
+
+    A Neuron worker holds no CUDA memory. On a host that also has an NVIDIA driver the probe
+    fails after model load: vllm-neuron sets ``CUDA_VISIBLE_DEVICES`` to ``-1``, and the probe
+    passes that to NVML as a device index. A host without the driver is not affected, because
+    the probe returns ``None`` when NVML does not initialize.
+
+    The import of this module calls this function one time in each worker process.
+    """
+    from vllm_omni.diffusion.worker import diffusion_worker as upstream_worker
+
+    if hasattr(upstream_worker, "get_process_gpu_memory"):
+        upstream_worker.get_process_gpu_memory = lambda local_rank: None
+
+
+_skip_cuda_memory_probe()
+
+
 # Build the SDPA fallback of the attention layers from the Neuron backend. The upstream
 # fallback raises NotImplementedError on Neuron (see install_neuron_sdpa_fallback).
 install_neuron_sdpa_fallback()
@@ -200,6 +219,20 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
 
         self._patch_in_same_node_as_function()
 
+        init_method = f"tcp://127.0.0.1:{self.od_config.master_port}"
+        if envs.VLLM_NEURON_CPU_MODE:
+            import torch
+
+            # vLLM-Omni picks a device as ``rank % device_count`` when it creates the process
+            # group, and CPU mode has no device. It skips that step when the group exists.
+            if not torch.distributed.is_initialized():
+                torch.distributed.init_process_group(
+                    backend=envs.get_dist_backend(),
+                    init_method=init_method,
+                    world_size=self.od_config.parallel_config.world_size,
+                    rank=self.rank,
+                )
+
         # A loopback TCP rendezvous, so vLLM Neuron's port-hold patch applies: rank 0 binds the
         # store at once (on another free port if a process on the host took this one between
         # its choice and the bind) and the other ranks read the actual port from a rendezvous
@@ -207,7 +240,7 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
         init_distributed_environment(
             world_size=self.od_config.parallel_config.world_size,
             rank=self.rank,
-            distributed_init_method=f"tcp://127.0.0.1:{self.od_config.master_port}",
+            distributed_init_method=init_method,
             local_rank=self.local_rank,
             backend=envs.get_dist_backend(),
         )

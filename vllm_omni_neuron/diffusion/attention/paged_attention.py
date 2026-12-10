@@ -37,6 +37,15 @@ serves every chunk. The pass's inputs (:class:`PagedAttentionInputs`):
   the pool (in place).
 * **Torch reference** :func:`_torch_paged_attend` (CPU, fake-tensor tracing, NKI disabled;
   masked keys get a large negative score bias), with the same commit write.
+
+A layer given a :class:`ConstMaxHistory` keeps the key side of the softmax bound with the pool:
+:func:`paged_commit_write_` records every written block's largest squared key norm in the
+layer's sidecar, and where the torch reference runs the layer attends with the bound-shifted
+softmax :func:`_torch_paged_attend_const_max` (no online maximum: the K-stationary layout of
+``kernels/nkilib/experimental/attention/attention_const_max.py``; its history phase over the
+pool as a kernel is ``attention_const_max_paged.py`` there, which no path here calls). The
+on-device kernels attend exactly, and the paged FA2 kernel's in-kernel commit does not write
+the sidecar.
 """
 
 from __future__ import annotations
@@ -145,6 +154,29 @@ class PagedAttentionInputs(NamedTuple):
     write_only: bool = False
 
 
+class ConstMaxHistory(NamedTuple):
+    """One layer's bound-shifted (const-max) attention over the paged history.
+
+    ``key_maxsq``: the layer's ``[num_blocks, N]`` fp32 view of the pool's key-norm sidecar
+    (``NeuronPagedKVPool.key_maxsq``): per (block, head) the largest squared norm of the block's
+    keys as stored, zero for a block no commit has written. Cached keys never change (RoPE is
+    applied before caching), so the commit that writes a block fixes its entry, and a pass's
+    history reference is a reduction of the entries of its listed blocks: no pass over the keys
+    and no collective. Bind it before the session's first commit, so that every listed block
+    has its entry.
+
+    Static hints (default ``False``): ``block_references`` gives every listed block its own
+    softmax reference and merges the blocks by their row sums, so a loud block sets the
+    reference of its own keys only (one reference for the whole history otherwise);
+    ``kernel_arithmetic`` runs the torch reference in the number formats of the const-max
+    kernel on Trainium 2 (:func:`_torch_paged_attend_const_max`).
+    """
+
+    key_maxsq: torch.Tensor
+    block_references: bool = False
+    kernel_arithmetic: bool = False
+
+
 def _torch_gather_paged_history(
     key_pool: torch.Tensor,
     value_pool: torch.Tensor,
@@ -209,12 +241,170 @@ def _torch_paged_attend(
     return out.transpose(2, 3).to(query.dtype)
 
 
+#: Row-sum floor of the const-max normalize (the ring driver's ``_SUM_CLAMP``).
+CONST_MAX_SUM_CLAMP = 1e-37
+
+
+def _torch_listed_key_maxsq(
+    key_maxsq: torch.Tensor,
+    block_table: torch.Tensor,
+    bounds: torch.Tensor,
+    num_history_blocks: int,
+    block_size: int,
+    all_visible: bool = False,
+) -> torch.Tensor:
+    """``[N, Hb]`` fp32: the sidecar entries of the listed history blocks.
+
+    Read through the block table, as the keys are, so an evicted block's entry leaves the
+    reduction with the block. A block that ``bounds`` masks whole counts as zero.
+    """
+    nb, n = key_maxsq.shape
+    hb = num_history_blocks
+    ids = block_table[:, :hb].to(torch.int64).reshape(-1)  # [N * Hb]
+    listed = key_maxsq.reshape(nb * n).index_select(0, ids).reshape(n, hb)
+    if all_visible:
+        return listed
+    b = bounds.reshape(-1).to(torch.int32)
+    lo = torch.arange(hb, device=bounds.device, dtype=torch.int32) * block_size
+    hi = lo + block_size
+    visible = (lo < b[0]) | (torch.maximum(lo, b[1]) < torch.minimum(hi, b[2]))
+    return torch.where(visible, listed, 0.0)
+
+
+def _const_max_reference(
+    query_sumsq: torch.Tensor, key_maxsq: torch.Tensor, scale: float, kernel_arithmetic: bool
+) -> torch.Tensor:
+    """The per-row softmax reference ``c_i = scale * |q_i| * max_j |k_j|`` of a key group.
+
+    No scaled score of row ``i`` over the group's keys exceeds it (Cauchy-Schwarz). bf16 in the
+    kernel's arithmetic: the rounding moves a row's probabilities by one common factor.
+    """
+    c = torch.sqrt(query_sumsq * (key_maxsq * (scale * scale)))
+    return c.to(torch.bfloat16).float() if kernel_arithmetic else c
+
+
+def _const_max_partial(
+    scores: torch.Tensor,
+    refs: torch.Tensor,
+    values: torch.Tensor,
+    key_bias: torch.Tensor | None,
+    kernel_arithmetic: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The unnormalized ``(sum_j P_ij v_j, sum_j P_ij)`` of every key group, ``P = exp(s - c)``.
+
+    ``scores`` ``[B, N, Sq, G, K]`` (scaled), ``refs`` ``[B, N, Sq, G]`` (each group's ``c``),
+    ``values`` ``[B or 1, N, G, K, D]``, ``key_bias`` ``[G, K]`` (0, or :data:`MASK_BIAS` on a
+    masked key) or ``None``. Returns ``[B, N, Sq, G, D]`` and ``[B, N, Sq, G]``.
+    """
+    shifted = scores - refs[..., None]
+    if kernel_arithmetic:
+        shifted = shifted.to(torch.float16).float()
+    if key_bias is not None:
+        shifted = shifted + key_bias
+    probs = torch.exp(shifted)
+    if kernel_arithmetic:
+        probs = probs.to(torch.bfloat16).float()
+    return torch.einsum("bnqgk,bngkd->bnqgd", probs, values), probs.sum(-1)
+
+
+def _const_max_merge(
+    outs: torch.Tensor, sums: torch.Tensor, refs: torch.Tensor, from_sums: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold the groups' partials, each under its own reference, into one ``(out, sum)`` per row.
+
+    ``outs`` ``[B, N, Sq, G, D]``, ``sums`` / ``refs`` ``[B, N, Sq, G]``. A group's partial is
+    its true contribution times ``exp(-ref)``, so the groups merge exactly once each is
+    rescaled by ``exp(ref - top)`` for one ``top`` per row, with the references as they were
+    subtracted (rounded). ``top`` is the largest reference, or with ``from_sums`` the largest
+    ``ref + log(sum)`` (a group's log-sum-exp) over the groups whose sum did not underflow
+    :data:`CONST_MAX_SUM_CLAMP`; a group whose sum did is dropped. The first leaves every group
+    as far below the loudest group's bound as that bound overshoots; the second keeps the
+    merged sum in ``[1, G]`` whatever the bounds are.
+    """
+    if from_sums:
+        seen = sums >= CONST_MAX_SUM_CLAMP
+        lse = refs + torch.log(sums.clamp(min=CONST_MAX_SUM_CLAMP))
+        top = torch.where(seen, lse, -torch.inf).amax(-1, keepdim=True)
+        weight = torch.where(seen, torch.exp(refs - top), 0.0)
+    else:
+        weight = torch.exp(refs - refs.amax(-1, keepdim=True))
+    return (outs * weight[..., None]).sum(-2), (sums * weight).sum(-1)
+
+
+def _torch_paged_attend_const_max(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_pool: torch.Tensor,
+    value_pool: torch.Tensor,
+    const_max: ConstMaxHistory,
+    block_table: torch.Tensor,
+    bounds: torch.Tensor,
+    scale: float,
+    num_history_blocks: int,
+    all_visible: bool = False,
+) -> torch.Tensor:
+    """Bound-shifted (const-max) attention over the paged visible history ++ the chunk.
+
+    The softmax of :func:`_torch_paged_attend` with no row maximum. Every key group (the listed
+    history, or with ``const_max.block_references`` each listed block; then the chunk) subtracts
+    its per-row reference (:func:`_const_max_reference`) before the exponential, the history's
+    from the sidecar (:func:`_torch_listed_key_maxsq`) and the chunk's from its own keys, and
+    accumulates ``[sum P v | sum P]`` unnormalized. :func:`_const_max_merge` folds the groups,
+    and one division by the row sum, floored at :data:`CONST_MAX_SUM_CLAMP`, normalizes. A
+    masked history key (``bounds``; null blocks included) gets :data:`MASK_BIAS` in its
+    exponent, so its probability is exactly zero. Equal to the exact attention up to rounding.
+
+    ``const_max.kernel_arithmetic`` narrows where the const-max kernel does on Trainium 2
+    (``attention_const_max.py``, ``ring_attention_const_max_fwd.py``): squared norms in fp32,
+    the reference in bf16, the queries pre-scaled in bf16, fp32 scores, ``scores - c`` in fp16,
+    bf16 probabilities, fp32 accumulation, merge and normalize.
+
+    Args and return value as :func:`_torch_paged_attend`.
+    """
+    arith = const_max.kernel_arithmetic
+    hb = num_history_blocks
+    n, block, d = value_pool.shape[1:]
+    q = query.float().permute(0, 2, 1, 3)  # [B, N, Sq, D]
+    q_sumsq = q.square().sum(-1, keepdim=True)
+    q = q * scale
+    if arith:
+        q = q.to(torch.bfloat16).float()
+    k_cur = key.float().permute(0, 2, 1, 3)
+    v_cur = value.float().permute(0, 2, 1, 3)
+    partials = []  # per phase: (outs, sums, refs), the key groups on dim 3
+    if hb:
+        k_hist, v_hist = _torch_gather_paged_history(key_pool, value_pool, block_table, hb)
+        groups = hb if const_max.block_references else 1
+        listed = _torch_listed_key_maxsq(
+            const_max.key_maxsq, block_table, bounds, hb, block, all_visible
+        )
+        maxsq = listed.reshape(n, 1, groups, -1).amax(-1)
+        refs = _const_max_reference(q_sumsq, maxsq, scale, arith)
+        scores = torch.einsum("bnqd,nds->bnqs", q, k_hist.float()).unflatten(-1, (groups, -1))
+        key_bias = None
+        if not all_visible:
+            visible = _torch_history_visibility(bounds, hb * block)
+            key_bias = torch.where(visible, 0.0, MASK_BIAS).reshape(groups, -1)
+        values = v_hist.float().reshape(1, n, groups, -1, d)
+        partials.append((*_const_max_partial(scores, refs, values, key_bias, arith), refs))
+    maxsq = k_cur.square().sum(-1).amax(-1)[..., None, None]  # [B, N, 1, 1]
+    refs = _const_max_reference(q_sumsq, maxsq, scale, arith)
+    scores = torch.einsum("bnqd,bnsd->bnqs", q, k_cur).unsqueeze(3)
+    partials.append((*_const_max_partial(scores, refs, v_cur.unsqueeze(2), None, arith), refs))
+    outs, sums, refs = (torch.cat(parts, dim=3) for parts in zip(*partials))
+    out, total = _const_max_merge(outs, sums, refs, const_max.block_references)
+    out = out * total.clamp(min=CONST_MAX_SUM_CLAMP).reciprocal()[..., None]
+    return out.transpose(2, 3).to(query.dtype)
+
+
 def paged_commit_write_(
     key_pool: torch.Tensor,
     value_pool: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     kv_cache_update_idx: torch.Tensor,
+    key_maxsq: torch.Tensor | None = None,
 ) -> None:
     """In place: the chunk's ``[1, S, N, D]`` K/V into the pool, one plane per (head, block).
 
@@ -222,6 +412,9 @@ def paged_commit_write_(
     checks before launch), so only every block's first slot is read: block ``f`` of head ``h``
     is plane ``kv_cache_update_idx[h, f * block] // block``. Static shapes: it also runs inside
     the device graphs (the ``attention_cte`` path).
+
+    ``key_maxsq`` (the layer's :class:`ConstMaxHistory` sidecar, ``[num_blocks, N]`` fp32):
+    every written plane's entry becomes the largest squared norm of its keys as stored.
     """
     nb, n, b, d = value_pool.shape
     frames = kv_cache_update_idx.shape[1] // b
@@ -230,6 +423,9 @@ def paged_commit_write_(
     new_k = key[0].transpose(0, 1).reshape(n * frames, b, d).transpose(1, 2)  # d-major planes
     value_pool.view(nb * n, b, d).index_copy_(0, planes, new_v.to(value_pool.dtype))
     key_pool.view(nb * n, d, b).index_copy_(0, planes, new_k.to(key_pool.dtype))
+    if key_maxsq is not None:
+        stored = new_k.to(key_pool.dtype).float()
+        key_maxsq.view(nb * n).index_copy_(0, planes, stored.square().sum(1).amax(1))
 
 
 # ------------------------------------------------------------------------------- device path
@@ -541,6 +737,7 @@ def attend_over_paged_history(
     scale: float,
     cp_group,
     replica_groups=(),
+    const_max: ConstMaxHistory | None = None,
 ):
     """Exact attention over the paged history (block table + two-range mask) and the chunk.
 
@@ -552,6 +749,11 @@ def attend_over_paged_history(
     place. The paged FA2 kernel runs where it can (LNC 1 or 2; ``replica_groups``: every CP
     group of the world, for its in-kernel all-gather), else ``attention_cte`` or the torch
     reference (see the module docstring).
+
+    ``const_max`` (default ``None``: exact everywhere): the layer's :class:`ConstMaxHistory`.
+    The torch commit then records the written blocks in its sidecar, and the torch reference
+    attends with the bound-shifted softmax (:func:`_torch_paged_attend_const_max`). Both
+    kernels attend exactly.
 
     ``query`` ``[B, Sq, N, D]`` (this rank's queries, not pre-scaled), ``key_shard`` /
     ``value_shard`` ``[B, S_local, N, D]``. Returns ``[B, N, D, Sq]`` (``None`` on a
@@ -572,11 +774,26 @@ def attend_over_paged_history(
         )
     history_tokens = int(paged.num_history_blocks) * value_pool.shape[2]
     key, value = _gather_chunk_kv(key_shard, value_shard, cp_group)
+    key_maxsq = None if const_max is None else const_max.key_maxsq
     if getattr(paged, "write_only", False) and paged.kv_cache_update_idx is not None:
-        paged_commit_write_(key_pool, value_pool, key, value, paged.kv_cache_update_idx)
+        paged_commit_write_(key_pool, value_pool, key, value, paged.kv_cache_update_idx, key_maxsq)
         return None
     if _can_use_paged_attention_kernel(query, key.shape[1], history_tokens):
         out = nki_paged_attend(query, key, value, key_pool, value_pool, paged, scale)
+    elif const_max is not None:
+        out = _torch_paged_attend_const_max(
+            query,
+            key,
+            value,
+            key_pool,
+            value_pool,
+            const_max,
+            paged.block_table,
+            paged.bounds,
+            scale,
+            paged.num_history_blocks,
+            all_visible=bool(getattr(paged, "all_visible", False)),
+        )
     else:
         out = _torch_paged_attend(
             query,
@@ -591,5 +808,5 @@ def attend_over_paged_history(
             all_visible=bool(getattr(paged, "all_visible", False)),
         )
     if paged.kv_cache_update_idx is not None:
-        paged_commit_write_(key_pool, value_pool, key, value, paged.kv_cache_update_idx)
+        paged_commit_write_(key_pool, value_pool, key, value, paged.kv_cache_update_idx, key_maxsq)
     return out

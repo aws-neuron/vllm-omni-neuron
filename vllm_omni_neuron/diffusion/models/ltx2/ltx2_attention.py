@@ -206,12 +206,13 @@ def _neuron_run_local_attention(self, query, key, value, attn_metadata):
     path = _local_attention_path(self, query, attn_metadata)
 
     # Under SP, each rank has only its shard of the video sequence. Gather K/V over the SP
-    # group, or the frames split at the shard boundary. Q and the output stay sharded. Only
-    # the ring kernel rings K/V itself, so every other path needs the gathered K/V.
+    # group of the active layout (see fold_cfg_into_cp), or the frames split at the shard
+    # boundary. Q and the output stay sharded. Only the ring kernel rings K/V itself, so
+    # every other path needs the gathered K/V.
     if path != "ring" and getattr(self, "_sp_gather_kv", False):
-        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+        from vllm_omni_neuron.diffusion.distributed.parallel_state import get_active_cp_group
 
-        sp_group = get_sp_group()
+        sp_group = get_active_cp_group()
         key = sp_group.all_gather(key.contiguous(), dim=1)
         value = sp_group.all_gather(value.contiguous(), dim=1)
 
@@ -222,15 +223,15 @@ def _neuron_run_local_attention(self, query, key, value, attn_metadata):
     # the graph has no K/V all-gather. The replica groups are static, so the compiled
     # forward does not recompile at each step.
     if path == "ring":
+        from vllm_omni_neuron.diffusion.distributed.parallel_state import cfg_folded_into_cp
+
+        groups, num_workers = self._ring_replica_groups, self._ring_num_workers
+        if cfg_folded_into_cp():
+            # The ring spans the merged groups of the SP ranks and the CFG replicas.
+            groups = self._ring_folded_groups
+            num_workers = len(groups[0])
         # q/k/v are [B, local_S, H, D]. The ring output is [B, H, local_S, D].
-        ring_out = _ltx2_ring_attend(
-            query,
-            key,
-            value,
-            self._ring_replica_groups,
-            self._ring_num_workers,
-            self.softmax_scale,
-        )
+        ring_out = _ltx2_ring_attend(query, key, value, groups, num_workers, self.softmax_scale)
         return ring_out.transpose(1, 2)
 
     return _nki_attend(query, key, value, scale=self.softmax_scale)
@@ -312,15 +313,19 @@ def install_neuron_ltx2_attention(transformer) -> int:
     from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
     sp_size = get_sp_group().world_size
-    ring_groups = None
+    ring_groups = folded_groups = None
     if sp_size > 1:
         from vllm.distributed import get_tensor_model_parallel_world_size
 
         from vllm_omni_neuron.diffusion.distributed.parallel_state import (
             get_cp_replica_groups,
+            get_folded_cp_replica_groups,
         )
 
-        ring_groups = get_cp_replica_groups(get_tensor_model_parallel_world_size(), sp_size)
+        tp_size = get_tensor_model_parallel_world_size()
+        ring_groups = get_cp_replica_groups(tp_size, sp_size)
+        # The ring of a phase that folds the CFG replicas in (see fold_cfg_into_cp), or None.
+        folded_groups = get_folded_cp_replica_groups(tp_size, sp_size)
 
     tagged = 0
     gathered = 0
@@ -339,6 +344,7 @@ def install_neuron_ltx2_attention(transformer) -> int:
             inner = getattr(attn_mod, "attn", None) if attn_mod is not None else None
             if inner is not None:
                 inner._ring_replica_groups = ring_groups
+                inner._ring_folded_groups = folded_groups
                 inner._ring_num_workers = sp_size
                 tagged += 1
 

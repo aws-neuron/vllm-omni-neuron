@@ -24,6 +24,7 @@ from torch import nn
 from transformers import AutoTokenizer
 from vllm_omni.config.stage_config import DiffusionStageRole, resolve_diffusion_stage_role
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.distributed.parallel_state import get_cfg_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
@@ -584,6 +585,79 @@ class NeuronFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
             coefficients,
         )
 
+    def fused_step(
+        self,
+        tail: Callable[..., tuple],
+        timestep: torch.Tensor,
+        sample: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run ``step`` with its convert, corrector and predictor in one launch of ``tail``.
+
+        The corrector inputs are those of ``_run_compiled_corrector``, and the history and order
+        bookkeeping is the upstream ``step``'s, so fused and separate steps can alternate within
+        a request. The predictor gets the previous model output at every step that has one. On
+        the order-1 last step ``_run_compiled_predictor`` passes the current output in its
+        place; rho is 0 there, so the history term is zero for either, and every step after the
+        first runs the same graph.
+
+        Args:
+            tail: Launches the compiled ``NeuronWanPipeline._fused_step_tail`` with its noise
+                predictions, scale and DiT input dtype bound.
+            timestep: Current timestep.
+            sample: Current latents.
+
+        Returns:
+            ``(prev_sample, model_input)``, the next latents and what ``tail`` cast them to for
+            the DiT (None when it made no cast).
+        """
+        if self.step_index is None:
+            self._init_step_index(timestep)
+        step_index = self.step_index
+        previous_model_output = self.model_outputs[-1]
+        last_sample = older_model_output = corrector_coefficients = None
+        if (
+            step_index > 0
+            and step_index - 1 not in self.disable_corrector
+            and self.last_sample is not None
+        ):
+            last_sample = self.last_sample
+            older_model_output = (
+                self.model_outputs[-2]
+                if self.this_order == 2
+                else previous_model_output.view_as(previous_model_output)
+            )
+            corrector_coefficients = self._corrector_coefficients[step_index - 1]
+            if self.this_order == 1 and step_index != 1:
+                corrector_coefficients = torch.cat(
+                    (corrector_coefficients[:4], self._corrector_coefficients[0, 4:])
+                )
+
+        prev_sample, model_input, model_output, sample = tail(
+            sample,
+            last_sample,
+            previous_model_output,
+            older_model_output,
+            self._predictor_coefficients[step_index],
+            corrector_coefficients,
+        )
+
+        for i in range(self.config.solver_order - 1):
+            self.model_outputs[i] = self.model_outputs[i + 1]
+            self.timestep_list[i] = self.timestep_list[i + 1]
+        self.model_outputs[-1] = model_output
+        self.timestep_list[-1] = timestep
+        # compile() admits only solver_order 2 with lower_order_final.
+        self.this_order = min(
+            self.config.solver_order,
+            len(self.timesteps) - step_index,
+            self.lower_order_nums + 1,
+        )
+        self.last_sample = sample
+        if self.lower_order_nums < self.config.solver_order:
+            self.lower_order_nums += 1
+        self._step_index += 1
+        return prev_sample, model_input
+
 
 class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
     """Wan 2.2 T2V pipeline for Neuron.
@@ -608,6 +682,104 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         scale: torch.Tensor,
     ) -> torch.Tensor:
         return negative_noise_pred + scale[0] * (positive_noise_pred - negative_noise_pred)
+
+    @staticmethod
+    def _fused_step_tail(
+        positive_noise_pred: torch.Tensor,
+        negative_noise_pred: torch.Tensor | None,
+        scale: torch.Tensor,
+        model_input_dtype: torch.dtype | None,
+        sample: torch.Tensor,
+        last_sample: torch.Tensor | None,
+        previous_model_output: torch.Tensor | None,
+        older_model_output: torch.Tensor | None,
+        predictor_coefficients: torch.Tensor,
+        corrector_coefficients: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """CFG combine, UniPC step and next DiT input cast of one denoise step, in one graph.
+
+        Runs what the separate graphs run, in their order: the cfg-parallel all-gather and
+        combine (``negative_noise_pred`` is None and ``positive_noise_pred`` is this rank's
+        branch) or ``_cfg_combine``, the cast to the latent dtype, ``_unipc_convert``,
+        ``_unipc_corrector`` (when ``last_sample`` is given), ``_unipc_predictor`` and the cast
+        of the next DiT input (when ``model_input_dtype`` is given). ``scale`` is a ``[1]`` fp32
+        tensor, so a guidance value is not a graph constant. A step with no corrector, the
+        first one, is traced through ``_fused_first_step_tail``.
+
+        Returns ``(prev_sample, model_input, model_output, sample)``: the next latents, their
+        cast for the DiT or None, and the converted model output and the corrected sample that
+        the scheduler keeps as history.
+        """
+        if negative_noise_pred is None:
+            gathered = get_cfg_group().all_gather(positive_noise_pred, separate_tensors=True)
+            positive_noise_pred, negative_noise_pred = gathered[0], gathered[1]
+            # The product is taken in fp32 and rounded once, as it is for the Python-float
+            # scale of NeuronCFGParallelMixin's eager combine.
+            difference = positive_noise_pred - negative_noise_pred
+            noise_pred = negative_noise_pred + (difference.to(torch.float32) * scale[0]).to(
+                difference.dtype
+            )
+        else:
+            noise_pred = NeuronWanPipeline._cfg_combine(
+                positive_noise_pred, negative_noise_pred, scale
+            )
+        noise_pred = NeuronWanPipeline._cast_latents(noise_pred, sample.dtype)
+
+        scheduler = NeuronFlowUniPCMultistepScheduler
+        model_output = scheduler._unipc_convert(noise_pred, sample, predictor_coefficients[1:2])
+        if last_sample is not None:
+            sample = scheduler._unipc_corrector(
+                last_sample,
+                model_output,
+                previous_model_output,
+                older_model_output,
+                corrector_coefficients,
+            )
+        # The first step has no previous output: its order-1 predictor takes the current one.
+        prev_sample = scheduler._unipc_predictor(
+            sample,
+            model_output,
+            model_output if previous_model_output is None else previous_model_output,
+            predictor_coefficients,
+        )
+        model_input = None
+        if model_input_dtype is not None:
+            model_input = NeuronWanPipeline._cast_latents(prev_sample, model_input_dtype)
+        return prev_sample, model_input, model_output, sample
+
+    @staticmethod
+    def _fused_first_step_tail(*inputs) -> tuple:
+        """``_fused_step_tail`` for a step with no corrector, as a function of its own.
+
+        Dynamo's recompile limit counts the graphs of one function. Traced apart, this graph
+        and the later steps' graph are each one per latent shape, as the separate graphs are.
+        """
+        return NeuronWanPipeline._fused_step_tail(*inputs)
+
+    def _get_compiled_gather_combine(self):
+        """Return the cfg-parallel gather + combine the mixin calls as ``fn(local_pred, scale)``.
+
+        With the fused step tail compiled, the gather and combine wait for the scheduler step
+        (see ``_defer_cfg_combine``).
+        """
+        if getattr(self, "_compiled_fused_step_tail", None) is None:
+            return NeuronCFGParallelMixin._get_compiled_gather_combine(self)
+        return self._defer_cfg_combine
+
+    def _defer_cfg_combine(
+        self,
+        positive_noise_pred: torch.Tensor,
+        true_cfg_scale: float,
+        negative_noise_pred: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Leave the CFG combine of this step to the fused step tail.
+
+        Returns ``positive_noise_pred`` in place of the combined prediction;
+        ``_fused_scheduler_step`` recognizes it by identity. Under cfg-parallel it is this
+        rank's branch and ``negative_noise_pred`` is None.
+        """
+        self._deferred_cfg_combine = (positive_noise_pred, negative_noise_pred, true_cfg_scale)
+        return positive_noise_pred
 
     def combine_cfg_noise(
         self,
@@ -640,6 +812,8 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
                 )
             positive_noise_pred = positive_noise_pred[0]
             negative_noise_pred = negative_noise_pred[0]
+        if getattr(self, "_compiled_fused_step_tail", None) is not None:
+            return self._defer_cfg_combine(positive_noise_pred, true_cfg_scale, negative_noise_pred)
         scale = torch.tensor([true_cfg_scale], dtype=torch.float32).to(positive_noise_pred.device)
         return compiled(positive_noise_pred, negative_noise_pred, scale)
 
@@ -770,6 +944,9 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         # Initialize transformers (weights loaded via load_weights later)
         model_config_overrides = dict(od_config.model_config or {})
         self._comfyui_fp8_model_path = model_config_overrides.pop("comfyui_fp8_model_path", None)
+        # model_config.fused_step_tail: under Lite, run the CFG combine, the scheduler step and
+        # the next DiT input cast of each denoise step as one graph (see _fused_step_tail).
+        self._use_fused_step_tail = bool(model_config_overrides.pop("fused_step_tail", False))
 
         if load_transformer:
             tf_config = load_transformer_config(model, "transformer", local_files_only)
@@ -824,6 +1001,14 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         self._guidance_scale_2 = None
         self._num_timesteps = None
         self._current_timestep = None
+
+        # Fused step tail state. The CFG branches and scale of the step whose combine waits for
+        # the scheduler step (see _defer_cfg_combine).
+        self._deferred_cfg_combine: tuple | None = None
+        # The latents the last fused step tail returned, and their cast for the next DiT pass.
+        self._fused_dit_input: tuple[torch.Tensor, torch.Tensor] | None = None
+        # CFG-scale device tensors by (value, device) (see _cfg_scale_tensor); kept across requests.
+        self._cfg_scale_tensors: dict[tuple, torch.Tensor] = {}
 
         # CPU offload of the DiT during VAE decode. Opt-in via vllm-omni's
         # ``enable_cpu_offload`` flag (default False)
@@ -1209,6 +1394,78 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         self._store_cross_attention_kv(context, key, tuple(kv_cache))
         return noise_pred
 
+    def _cfg_scale_tensor(self, scale: float, device) -> torch.Tensor:
+        """Return ``scale`` as the ``[1]`` fp32 device tensor the fused step tail takes.
+
+        The tensors are cached per (value, device).
+        """
+        cache, key = self._cfg_scale_tensors, (float(scale), str(device))
+        if key not in cache:
+            cache[key] = torch.tensor([float(scale)], dtype=torch.float32).to(device)
+        return cache[key]
+
+    def _dit_input(self, hidden_states: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Return ``hidden_states`` in the DiT dtype.
+
+        Takes the cast the last fused step tail made of them, else runs the cast graph.
+        """
+        fused = self._fused_dit_input
+        if fused is not None and fused[0] is hidden_states and fused[1].dtype == dtype:
+            return fused[1]
+        return self._cast_device_dtype(hidden_states, dtype)
+
+    def _fused_scheduler_step(self, noise_pred, t, latents, per_request_scheduler=None):
+        """Finish a step whose CFG combine was deferred, as one fused step tail.
+
+        Returns ``(noise_pred, None)`` when ``noise_pred`` has no deferred combine. When the
+        scheduler has no Lite schedule, runs the separate combine graph and returns
+        ``(combined noise prediction, None)``. Else returns ``(noise_pred, next latents)``.
+        """
+        deferred, self._deferred_cfg_combine = self._deferred_cfg_combine, None
+        self._fused_dit_input = None
+        if deferred is None or deferred[0] is not noise_pred:
+            return noise_pred, None
+        positive_noise_pred, negative_noise_pred, true_cfg_scale = deferred
+        scheduler = self.scheduler if per_request_scheduler is None else per_request_scheduler
+        if getattr(scheduler, "_predictor_coefficients", None) is None:
+            if negative_noise_pred is None:
+                compiled = NeuronCFGParallelMixin._get_compiled_gather_combine(self)
+                return compiled(positive_noise_pred, true_cfg_scale), None
+            scale = torch.tensor([true_cfg_scale], dtype=torch.float32).to(
+                positive_noise_pred.device
+            )
+            return self._compiled_cfg_combine(positive_noise_pred, negative_noise_pred, scale), None
+
+        scale = self._cfg_scale_tensor(true_cfg_scale, latents.device)
+        # The DiT returns the dtype it reads.
+        model_input_dtype = positive_noise_pred.dtype
+        if model_input_dtype == latents.dtype:
+            model_input_dtype = None
+
+        def tail(sample, last_sample, *history):
+            compiled = (
+                self._compiled_fused_first_step_tail
+                if last_sample is None
+                else self._compiled_fused_step_tail
+            )
+            return compiled(
+                positive_noise_pred,
+                negative_noise_pred,
+                scale,
+                model_input_dtype,
+                sample,
+                last_sample,
+                *history,
+            )
+
+        prev_sample, model_input = scheduler.fused_step(tail, t, latents)
+        if model_input is not None and scheduler.step_index < len(scheduler.timesteps):
+            self._fused_dit_input = (prev_sample, model_input)
+        # Queue backpressure, as in scheduler_step_maybe_with_cfg.
+        source = prev_sample.view(-1)[:1]
+        torch.empty_like(source).copy_(source)
+        return noise_pred, prev_sample
+
     def predict_noise(self, current_model=None, **kwargs):
         timestep = kwargs["timestep"]
         lite_runtime = is_lite_runtime()
@@ -1229,9 +1486,7 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         if current_model is None:
             current_model = self.transformer
         if lite_runtime:
-            kwargs["hidden_states"] = self._cast_device_dtype(
-                kwargs["hidden_states"], current_model.dtype
-            )
+            kwargs["hidden_states"] = self._dit_input(kwargs["hidden_states"], current_model.dtype)
         context, key, entry = self._cross_attention_kv_entry_for(current_model, kwargs)
         if entry is None:
             noise_pred = self._predict_noise_and_generate_cross_attention_kv(
@@ -1261,6 +1516,11 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         per_request_scheduler=None,
         generator=None,
     ):
+        noise_pred, fused_latents = self._fused_scheduler_step(
+            noise_pred, t, latents, per_request_scheduler
+        )
+        if fused_latents is not None:
+            return fused_latents
         if is_lite_runtime():
             noise_pred = self._cast_device_dtype(noise_pred, latents.dtype)
         latents = super().scheduler_step_maybe_with_cfg(
@@ -1520,6 +1780,17 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
                 **kwargs,
             )
             self.scheduler.compile(*args, **kwargs)
+            if self._use_fused_step_tail:
+                self._compiled_fused_first_step_tail = _compile_lite_helper(
+                    self._fused_first_step_tail,
+                    *args,
+                    **kwargs,
+                )
+                self._compiled_fused_step_tail = _compile_lite_helper(
+                    self._fused_step_tail,
+                    *args,
+                    **kwargs,
+                )
         return self
 
     def load_weights(self, weights=None):

@@ -574,6 +574,10 @@ class LingBotSelfAttention(WanSelfAttentionBF16Fused):
     #: Sequence parallelism (``LingBotTransformer3DModel._set_sequence_parallel``): the padded
     #: length the output is reduce-scattered at (``None``: all-reduce).
     sp_padded_len = None
+    #: This layer's ``paged_attention.ConstMaxHistory`` over its view of the pool's key-norm
+    #: sidecar (``None``: exact attention, the sidecar unused). Set per layer, before the
+    #: session's first commit.
+    const_max = None
 
     @property
     def num_sp_heads(self) -> int:
@@ -646,6 +650,7 @@ class LingBotSelfAttention(WanSelfAttentionBF16Fused):
             self.scale,
             self.cp_group,
             getattr(self, "cp_replica_groups", ()),
+            const_max=self.const_max,
         )
         if getattr(paged, "write_only", False) and paged.kv_cache_update_idx is not None:
             return None  # the commit pass's last layer: only the pool write is needed

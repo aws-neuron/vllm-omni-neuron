@@ -68,6 +68,11 @@ class NeuronPagedKVPool:
     ``layers[i] = (key, value)``: K ``paged_attention.key_pool_shape(...)`` (the DiT's K layout)
     and V ``[num_blocks, N, block, D]`` (token-major).
     Block 0 is the null block (zero, never written).
+
+    ``key_maxsq[i]`` ``[num_blocks, N]`` fp32, zeroed with the pool: layer ``i``'s key-norm
+    sidecar, per (block, head) the largest squared norm of the block's keys. A layer that
+    attends with the bound-shifted softmax binds it (``paged_attention.ConstMaxHistory``) and
+    its commits write it beside the K blocks; no other layer reads or writes it.
     """
 
     def __init__(
@@ -103,6 +108,12 @@ class NeuronPagedKVPool:
                 self.backing[i, 1].view(self.value_shape),
             )
             for i in range(self.num_layers)
+        ]
+        self.key_maxsq_backing = torch.zeros(
+            (self.num_layers, self.num_blocks, n), dtype=torch.float32, device=self.device
+        )
+        self.key_maxsq: list[torch.Tensor] = [
+            self.key_maxsq_backing[i] for i in range(self.num_layers)
         ]
 
     @property

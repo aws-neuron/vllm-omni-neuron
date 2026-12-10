@@ -173,14 +173,16 @@ def merge_sp_partials(
         numerator: ``[1, T, H * d_head]``, the unnormalized attention of this rank's K|V shard.
         row_sum: ``[1, T, H]`` float32 softmax denominators of this rank's shard.
         neg_scaled_max: ``[1, T, H]`` float32 ``-scale * row max`` of this rank's shard.
-        sp_group: the SP group coordinator (``get_sp_group()``).
+        sp_group: the group of the active SP layout (``get_active_cp_group()``).
 
     Returns:
         ``[1, T, H * d_head]`` in the dtype of ``numerator``.
 
     Example::
 
-        out = merge_sp_partials(*fused_audio_cross_attention(..., sp_partial=True), get_sp_group())
+        out = merge_sp_partials(
+            *fused_audio_cross_attention(..., sp_partial=True), get_active_cp_group()
+        )
     """
     _, t_len, num_heads = row_sum.shape
     inner = numerator.shape[-1]
