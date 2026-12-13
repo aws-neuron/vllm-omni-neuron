@@ -19,3 +19,9 @@ This product includes example data from LingBot-World
 (https://github.com/Robbyant/lingbot-world, examples/00), licensed under the Apache License,
 Version 2.0, unmodified:
   test/neuron/lingbot_world/assets/example_00/
+
+This product includes software derived from vLLM-Omni's YuE2 integration
+(https://github.com/vllm-project/vllm-omni, tag v0.32.0, vllm_omni/model_executor/models/yue2/yue2.py),
+licensed under the Apache License, Version 2.0:
+  vllm_omni_neuron/diffusion/models/yue2/yue2_transformer.py
+  vllm_omni_neuron/diffusion/models/yue2/yue2_vae.py

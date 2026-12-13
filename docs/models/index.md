@@ -41,6 +41,13 @@ on Trainium.
 Text-to-audio-video and first/last-keyframe-to-audio-video recipe, with a soundtrack, for MiniMax-H3 on Trainium.
 :::
 
+:::{grid-item-card} YuE2-3B
+:link: yue2-3b
+:link-type: doc
+
+Text-to-music recipe for YuE2-3B on Trainium: an AR stage on vLLM-Neuron and an acoustic stage.
+:::
+
 :::{grid-item-card} FLUX.3 Action
 :link: flux3-action
 :link-type: doc
@@ -66,6 +73,7 @@ WAN 2.2 I2V <wan22-i2v-14b>
 HunyuanVideo-1.5 T2V <hunyuanvideo-1-5>
 LTX-2.3 <ltx2-22b>
 MiniMax-H3 <minimax-h3>
+YuE2-3B <yue2-3b>
 FLUX.3 Action <flux3-action>
 LingBot-World-V2 <lingbot-world-v2>
 :::

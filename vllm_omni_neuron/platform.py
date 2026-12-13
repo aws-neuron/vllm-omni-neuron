@@ -54,6 +54,11 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
         return "vllm_omni/model_executor/stage_configs"
 
     @classmethod
+    def get_omni_ar_worker_cls(cls) -> str:
+        """Worker for ``llm_ar`` stages: vLLM-Neuron's LLM worker (see ``vllm_omni_neuron.ar``)."""
+        return "vllm_omni_neuron.ar.worker.NeuronARWorker"
+
+    @classmethod
     def get_diffusion_worker_cls(cls) -> str:
         return "vllm_omni_neuron.diffusion.worker.diffusion_worker.NeuronDiffusionWorker"
 

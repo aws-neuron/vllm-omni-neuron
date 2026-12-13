@@ -1,0 +1,49 @@
+# YuE2-3B text-to-music on Neuron: an AR stage (vLLM-Neuron) and an acoustic stage
+# (NAR flow matching + VAE decoder), one NeuronCore each.
+#
+# The clip length is compiled into the acoustic graphs. `frames` (25 per second) must be
+# the same in both stages: stage 0 generates exactly that many codec tokens and stage 1
+# synthesizes exactly that many frames. 3750 frames = 2.5 minutes.
+pipeline: yue2_neuron
+async_chunk: false
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    devices: "0"
+    enforce_eager: false
+    enable_prefix_caching: false
+    # Text + ABC score + codec frames of one song share one AR context.
+    max_model_len: 8192
+    max_num_batched_tokens: 8192
+    # The checkpoint ships no HF tokenizer (only qwen.tiktoken, which the client reads);
+    # every prompt arrives as token ids.
+    skip_tokenizer_init: true
+    hf_overrides:
+      # The AR branch is a plain Qwen3 decoder: vLLM-Neuron's Qwen3 model serves it and
+      # ignores the checkpoint's NAR tensors.
+      architectures: ["Qwen3ForCausalLM"]
+    default_sampling_params:
+      # The semantic phase; the client overrides these for the ABC phase.
+      detokenize: false
+      stop_token_ids: [151852]  # MUSIC_END
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 100
+      repetition_penalty: 1.2
+      min_tokens: 3750
+      max_tokens: 3750
+
+  - stage_id: 1
+    max_num_seqs: 1
+    devices: "1"
+    engine_args:
+      model_class_name: NeuronYue2AcousticPipeline
+      dtype: bfloat16
+      model_config:
+        frames: 3750
+        ar_bucket: 8192
+        vae_path: m-a-p/YuE2-Vae
+    default_sampling_params:
+      seed: 831001
