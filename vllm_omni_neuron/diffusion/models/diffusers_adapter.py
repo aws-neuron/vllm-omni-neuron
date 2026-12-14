@@ -52,6 +52,7 @@ class _CompiledEulerStep:
         self._update = torch.compile(_euler_update, **compile_kwargs)
         self._sigmas = None
         self._dts = None
+        self._in_flight = None
 
     def _dts_for(self, sigmas, device):
         # set_timesteps creates a new sigmas tensor per request: one device-to-host copy per request.
@@ -71,9 +72,18 @@ class _CompiledEulerStep:
         scheduler = self._scheduler
         if scheduler.step_index is None:
             scheduler._init_step_index(timestep)
+            self._in_flight = None
         dt = self._dts_for(scheduler.sigmas, sample.device)[scheduler.step_index]
         prev_sample = self._update(sample, model_output, dt)
+        # Executions run asynchronously and the runtime queues at most 8 by default, so the
+        # denoising loop can fill the queue ("Execution Queue Full"). Waiting for the previous
+        # step keeps at most two steps in flight (aws-neuron/torch-neuronx#1056).
+        if self._in_flight is not None:
+            self._in_flight.cpu()
+        self._in_flight = prev_sample
         scheduler._step_index += 1
+        if scheduler._step_index == len(scheduler.timesteps):
+            self._in_flight = None
         if not return_dict:
             return (prev_sample,)
         return FlowMatchEulerDiscreteSchedulerOutput(prev_sample=prev_sample)
@@ -82,6 +92,26 @@ class _CompiledEulerStep:
 # libtorch-neuronx-lite's eager kernels reject a copy from a non-contiguous view
 # ("Expected self.is_contiguous()") and a copy that changes dtype ("Expected self.dtype() ==
 # dst.dtype()"). The regions below that need either run compiled, or are rewritten here.
+
+
+def _timesteps_in_dtype(set_timesteps, scheduler, dtype):
+    """Wrap ``scheduler.set_timesteps`` so ``scheduler.timesteps`` is already in ``dtype``.
+
+    Klein broadcasts each timestep with ``t.expand(batch).to(latents.dtype)``, a dtype-changing
+    copy from a stride-0 view that the lite eager kernels reject. With the timesteps already in
+    the latents dtype, ``.to()`` is a no-op. The cast runs on CPU (once per request) for the same
+    reason. Klein casts the timestep to this dtype before the transformer anyway, so the values
+    the transformer sees are unchanged; the Euler step uses sigmas, not timesteps.
+    """
+
+    @functools.wraps(set_timesteps)
+    def wrapper(*args, **kwargs):
+        set_timesteps(*args, **kwargs)
+        timesteps = scheduler.timesteps
+        if timesteps.dtype != dtype:
+            scheduler.timesteps = timesteps.detach().to("cpu").to(dtype).to(timesteps.device)
+
+    return wrapper
 
 
 class _ConcatenatedHiddenStates(torch.nn.Module):
@@ -267,6 +297,8 @@ class NeuronDiffusersAdapterPipeline(DiffusersAdapterPipeline):
 
         pipeline._unpack_latents_with_ids = torch.compile(unpack_contiguous, **compile_kwargs)
         pipeline._unpatchify_latents = torch.compile(pipeline._unpatchify_latents, **compile_kwargs)
-        pipeline._prepare_timestep = torch.compile(pipeline._prepare_timestep, **compile_kwargs)
+        pipeline.scheduler.set_timesteps = _timesteps_in_dtype(
+            pipeline.scheduler.set_timesteps, pipeline.scheduler, self.od_config.dtype
+        )
         self._pipeline.scheduler.step = _CompiledEulerStep(self._pipeline.scheduler, compile_kwargs)
         return self

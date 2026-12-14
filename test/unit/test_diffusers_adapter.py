@@ -73,7 +73,7 @@ def test_compile_wraps_transformer_and_decoder_and_returns_adapter(adapter, monk
     compile_model = MagicMock(return_value=compiled)
     monkeypatch.setattr(torch, "compile", compile_model)
     assert adapter.compile(backend="neuron", options={"compiler_workdir": "/tmp/test"}) is adapter
-    assert compile_model.call_count == 7
+    assert compile_model.call_count == 6
     compile_model.assert_any_call(
         original,
         backend="neuron",
@@ -426,6 +426,44 @@ def test_compiled_scheduler_step_matches_diffusers_bitwise(adapter):
         actual = compiled.step(noise, t, actual).prev_sample
     assert compiled.step_index == reference.step_index == 4
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_compiled_scheduler_timesteps_are_in_pipeline_dtype(adapter):
+    from diffusers.pipelines.flux2.pipeline_flux2_klein import retrieve_timesteps
+
+    reference = FlowMatchEulerDiscreteScheduler()
+    scheduler = adapter._pipeline.scheduler
+    adapter.compile(backend="eager")
+    sigmas = torch.linspace(1.0, 1 / 4, 4).numpy()
+    for s in (reference, scheduler):
+        # retrieve_timesteps checks set_timesteps' signature for ``sigmas``.
+        retrieve_timesteps(s, 4, "cpu", sigmas=sigmas, mu=1.0)
+    assert scheduler.timesteps.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        scheduler.timesteps, reference.timesteps.to(torch.bfloat16), rtol=0, atol=0
+    )
+    latents = torch.zeros(2, 16, 8, dtype=torch.bfloat16)
+    t = scheduler.timesteps[0]
+    # Klein's broadcast is now a view: no dtype-changing copy for the lite eager kernels.
+    timestep = t.expand(latents.shape[0]).to(latents.dtype)
+    assert timestep.data_ptr() == t.data_ptr()
+    assert torch.equal(timestep, reference.timesteps[0].expand(2).to(torch.bfloat16))
+
+
+def test_compiled_scheduler_step_keeps_two_steps_in_flight(adapter, monkeypatch):
+    waited = []
+    monkeypatch.setattr(torch.Tensor, "cpu", lambda self: waited.append(self) or self)
+    scheduler = adapter._pipeline.scheduler
+    adapter.compile(backend="eager")
+    _set_schedule(scheduler, 4, 16)
+    latents = torch.randn(1, 16, 8, dtype=torch.bfloat16)
+    outputs = []
+    for t in scheduler.timesteps:
+        latents = scheduler.step(torch.randn_like(latents), t, latents, return_dict=False)[0]
+        outputs.append(latents)
+    # Each step waits for the previous one; the last step's sample is consumed by the pipeline.
+    assert [id(x) for x in waited] == [id(x) for x in outputs[:-1]]
+    assert scheduler.step._in_flight is None
 
 
 def test_compile_rejects_unsupported_scheduler(adapter):
