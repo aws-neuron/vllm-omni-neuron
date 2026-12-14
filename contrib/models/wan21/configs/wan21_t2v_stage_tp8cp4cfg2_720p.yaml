@@ -1,0 +1,20 @@
+# Wan2.1 text-to-video (WanPipeline) on 64 NeuronCores (trn2.48xlarge): TP8 x CP4 x CFG2.
+# Wan2.1 has a single DiT expert, so boundary_ratio: 0.0 loads only `transformer`.
+stages:
+  - stage_id: 0
+    max_num_seqs: 2
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: WanPipeline
+      dtype: bfloat16
+      boundary_ratio: 0.0
+      flow_shift: 5.0
+      vae_use_tiling: true
+      model_config:
+        tp_sequence_parallel: true
+      parallel_config:
+        tensor_parallel_size: 8
+        ring_degree: 4
+        cfg_parallel_size: 2
+        vae_patch_parallel_size: 32

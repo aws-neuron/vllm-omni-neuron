@@ -56,7 +56,13 @@ from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import div_ceil
 from ...core.utils.modular_allocator import ModularAllocator
 from ...core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
-from .attention_const_max import _attention_const_max_partial
+from .attention_const_max import (
+    _attention_const_max_hbm_acc,
+    _attention_const_max_partial,
+    _pad_key_sum,
+    _resident_kv_bytes,
+    choose_q_group,
+)
 
 _P = nl.tile_size.pmax  # 128: partition dimension (also the head dim and the 128-token group size)
 _PSUM_BANK_SIZE = nl.tile_size.psum_bank_fmax_bytes  # 2048: per-bank byte stride for psum address free-offset
@@ -144,6 +150,25 @@ def _issue_kv_permute(cur_k, nxt_k, cur_v, nxt_v, replica_group):
     )
 
 
+def _issue_ring_permute(kv_bufs, k_bufs, v_bufs, src, dst, chunk_start, chunk_end, replica_group):
+    """Rotate ring buffer ``src`` into ``dst`` for heads [chunk_start, chunk_end): one joint K|V
+    permute when the chunk spans every head of joint buffers, else separate K and V permutes."""
+    if kv_bufs and chunk_end - chunk_start == kv_bufs[src].shape[1]:
+        ncc.collective_permute_implicit(
+            srcs_by_channel=[[kv_bufs[src]]],
+            dsts_by_channel=[[kv_bufs[dst]]],
+            replica_group=replica_group,
+        )
+    else:
+        _issue_kv_permute(
+            k_bufs[src][chunk_start:chunk_end],
+            k_bufs[dst][chunk_start:chunk_end],
+            v_bufs[src][chunk_start:chunk_end],
+            v_bufs[dst][chunk_start:chunk_end],
+            replica_group,
+        )
+
+
 def _shard_batch_runs(batch_heads, num_heads_per_shard, head_offset, has_remainder, shard_id):
     """Contiguous `_HeadRange` runs of heads this LNC shard owns.
 
@@ -167,9 +192,21 @@ def _shard_batch_runs(batch_heads, num_heads_per_shard, head_offset, has_remaind
     return runs
 
 
-# Per-partition SBUF (bytes) reserved for everything OTHER than the o_acc/sum_acc accumulators:
-# the K/V double-buffered stream, normalize scratch, and allocator fragmentation.
+# Per-partition SBUF (bytes) reserved for everything OTHER than the o_acc/sum_acc accumulators
+# (and, at inference, one head's resident K/V): the per-Q-block work and the K/V stream, normalize
+# scratch, and allocator fragmentation.
 _ACC_SBUF_RESERVE_BYTES = 40 * 1024
+
+
+def _num_shifted_buffers():
+    """Six `shifted` slots on trn3 (eight do not fit at 720p); trn2 keeps two until measured."""
+    return 6 if nisa.get_nc_version() >= nisa.nc_version.gen4 else 2
+
+
+def _acc_bytes_per_head(num_token_groups, head_dim):
+    """Per-partition bytes of one head's resident fp32 accumulator: o_acc num_token_groups*head_dim
+    + sum_acc num_token_groups words."""
+    return num_token_groups * 4 * (head_dim + 1)
 
 
 def _heads_per_chunk(num_token_groups, head_dim):
@@ -187,11 +224,21 @@ def _heads_per_chunk(num_token_groups, head_dim):
     Example: num_token_groups=42 (seqlen=5376), head_dim=128 -> bytes_per_head = 42*4*129 ≈ 21.7 KB;
     budget ≈ 168 KB (trn2) -> 7 heads/chunk.
     """
-    bytes_per_head = (
-        num_token_groups * 4 * (head_dim + 1)
-    )  # o_acc num_token_groups*head_dim*4 + sum_acc num_token_groups*4
+    bytes_per_head = _acc_bytes_per_head(num_token_groups, head_dim)
     budget = nl.tile_size.sbuf_fmax_bytes - _ACC_SBUF_RESERVE_BYTES
     return max(1, budget // bytes_per_head)
+
+
+def _sbuf_acc_fits_resident_kv(num_owned, num_token_groups, head_dim, seq_padded):
+    """Whether a core's ``num_owned`` resident accumulators fit SBUF next to one head's resident K
+    and [V|1] (_resident_kv_bytes), with the usual reserve. Decides where the ring keeps its
+    cross-step accumulator at inference (see ring_attention_const_max_fwd)."""
+    return (
+        num_owned * _acc_bytes_per_head(num_token_groups, head_dim)
+        + _resident_kv_bytes(seq_padded, head_dim)
+        + _ACC_SBUF_RESERVE_BYTES
+        <= nl.tile_size.sbuf_fmax_bytes
+    )
 
 
 def _head_chunks(batch_heads, chunk_width):
@@ -675,6 +722,9 @@ def _normalize_one_batch(
     lse_dtype,
     allocator,
     c_row_b,
+    num_pad_keys=0,
+    row_offset=0,
+    tp_out=False,
 ):
     """Normalize one head from the resident SBUF accumulator: o = o_acc / sum_acc.
 
@@ -682,7 +732,12 @@ def _normalize_one_batch(
     o_aug_acc_sb[:, aug_col_base + g*(head_dim+1) : +(head_dim+1)] — head_dim output cols then 1 sum col.
     Optionally lse = c_i + log(sum_acc), where c_i is the per-row bound the exp subtracted.
     Token-group g maps to column g of the (128, num_token_groups) LSE tile; query pos i = g*128 + r
-    maps to tile[r, g].
+    maps to tile[r, g]. The num_pad_keys zero-K/V keys are dropped from sum_acc first (see _pad_key_sum).
+    The ``seqlen`` rows land at ``o_out_batch[row_offset:]`` (a split head's share, see _SplitRows).
+
+    With ``tp_out``, ``o_out_batch`` is d-major ``[head_dim, out_seqlen]`` and each chunk's groups
+    are transposed on the PE into one ``[head_dim, tokens]`` tile before the store, so the row
+    offset becomes a column offset.
     """
     # Scratch drawn once from the shared allocator, freed on exit. This pass runs interleaved with
     # the last ring step's base-kernel compute; those (compiler-managed) buffers are placed around
@@ -711,6 +766,24 @@ def _normalize_one_batch(
         block_dim=[num_chunks],
         num_free_tiles=[chunks_in_flight],
     )
+    # d-major: the chunk's transposed tile, head_dim partitions by the chunk's token columns.
+    o_t_sb = (
+        allocator.alloc_sbuf_tensor(
+            shape=(head_dim, _NORM_STORE_GROUPS * _P),
+            dtype=o_out_batch.dtype,
+            block_dim=[num_chunks],
+            num_free_tiles=[chunks_in_flight],
+        )
+        if tp_out
+        else None
+    )
+    # Two banks, so consecutive groups' transposes do not serialize on one accumulation group.
+    # PSUM is addressed a bank at a time, so these are not drawn from `allocator` (which packs SBUF).
+    t_psum = (
+        [nl.ndarray((head_dim, _P), dtype=o_out_batch.dtype, buffer=nl.psum) for _ in range(2)]
+        if tp_out
+        else None
+    )
     # LSE is already one contiguous (128, num_token_groups) tile in HBM, so the whole head's columns
     # are filled here and stored with a single DMA after the loop.
     lse_all = allocator.alloc_sbuf_tensor(shape=(_P, num_token_groups), dtype=lse_dtype) if training else None
@@ -719,9 +792,10 @@ def _normalize_one_batch(
     # strided AP _assemble_c_row stored it with (tile[r, g] = c_{g*128+r}); each group's LSE column
     # adds its own c column (c_i varies per query row).
     c_row_tile = None
-    if training:
+    if training or num_pad_keys:
         c_row_tile = allocator.alloc_sbuf_tensor(shape=(_P, num_token_groups), dtype=c_row_b.dtype)
         nisa.dma_copy(dst=c_row_tile, src=c_row_b.ap(pattern=[[1, _P], [_P, num_token_groups]], offset=0))
+    pad_sum = _pad_key_sum(c_row_tile, _P, num_token_groups, num_pad_keys) if num_pad_keys else None
 
     for chunk_idx in range(num_chunks):
         first_group = chunk_idx * _NORM_STORE_GROUPS
@@ -746,11 +820,32 @@ def _normalize_one_batch(
             # working range: a loud head's legitimate peaked-row sum can sit around e^-25 (~1e-11), which
             # a 1e-9 floor would overwrite and rescale the row by ~100x. sum_clamped feeds both the
             # reciprocal (output scale) and the log (LSE), so the clamp runs once. See _SUM_CLAMP.
-            nisa.tensor_scalar(dst=sum_buf[:rows, :], data=sum_view, op0=nl.maximum, operand0=_SUM_CLAMP)
+            sum_src = sum_view
+            if pad_sum is not None:
+                nisa.tensor_tensor(
+                    dst=sum_buf[:rows, :],
+                    data1=sum_view,
+                    data2=pad_sum[:rows, group_idx : group_idx + 1],
+                    op=nl.subtract,
+                )
+                sum_src = sum_buf[:rows, :]
+            nisa.tensor_scalar(dst=sum_buf[:rows, :], data=sum_src, op0=nl.maximum, operand0=_SUM_CLAMP)
             nisa.reciprocal(dst=inv_buf[:rows, :], data=sum_buf[:rows, :])
 
             # Scale straight from the SBUF accumulator into this group's slot of the chunk buffer.
             nisa.tensor_scalar(dst=o_slot[:rows, :], data=o_view, op0=nl.multiply, operand0=inv_buf[:rows, :])
+
+            if tp_out:
+                # [rows, head_dim] -> [head_dim, rows] on the PE, into this group's token columns of
+                # the chunk's transposed tile. Evict on the Scalar engine, leaving Vector to the
+                # next group's scale.
+                bank = t_psum[group_idx % 2]
+                nisa.nc_transpose(bank[:head_dim, :rows], o_slot[:rows, :])
+                nisa.tensor_copy(
+                    o_t_sb[chunk_idx][:head_dim, local_idx * _P : local_idx * _P + rows],
+                    bank[:head_dim, :rows],
+                    engine=nisa.engine.scalar,
+                )
 
             if training:
                 lse_col = lse_all[:, group_idx : group_idx + 1]
@@ -771,6 +866,21 @@ def _normalize_one_batch(
                     op=nl.add,
                 )
 
+        if tp_out:
+            # One DMA for the whole chunk, a partial final group included: element (c, t) of the
+            # transposed tile lands at o_out_batch[c, row_offset + first_group*128 + t], so
+            # partitions stride by the output's own row length and the tokens are contiguous.
+            tokens = min(_NORM_STORE_GROUPS * _P, seqlen - first_group * _P)
+            nisa.dma_copy(
+                dst=o_out_batch.ap(
+                    pattern=[[o_out_batch.shape[1], head_dim], [1, tokens]],
+                    offset=row_offset + first_group * _P,
+                ),
+                src=o_t_sb[chunk_idx][:head_dim, :tokens],
+                dge_mode=nisa.dge_mode.hwdge,
+                engine=nisa.engine.sync,
+            )
+            continue
         # One strided DMA for the chunk's whole groups: element (r, g, c) of the chunk buffer lands at
         # o_out_batch[(first_group + g)*128 + r, c], so partitions stride by head_dim and each group
         # strides by a whole 128-token block.
@@ -778,7 +888,7 @@ def _normalize_one_batch(
             nisa.dma_copy(
                 dst=o_out_batch.ap(
                     pattern=[[head_dim, _P], [_P * head_dim, whole_groups], [1, head_dim]],
-                    offset=first_group * _P * head_dim,
+                    offset=(row_offset + first_group * _P) * head_dim,
                 ),
                 src=o_chunk[:_P, : whole_groups * head_dim],
                 dge_mode=nisa.dge_mode.hwdge,
@@ -790,7 +900,7 @@ def _normalize_one_batch(
             tail_start = tail_group * _P
             tail_rows = seqlen - tail_start
             nisa.dma_copy(
-                dst=o_out_batch[tail_start : tail_start + tail_rows, :],
+                dst=o_out_batch[row_offset + tail_start : row_offset + tail_start + tail_rows, :],
                 src=o_chunk[:tail_rows, whole_groups * head_dim : (whole_groups + 1) * head_dim],
                 dge_mode=nisa.dge_mode.hwdge,
                 engine=nisa.engine.sync,
@@ -802,6 +912,62 @@ def _normalize_one_batch(
 
     # Free this head's normalize scratch before the next head's fold+normalize.
     allocator.set_current_address(scratch_addr)
+
+
+class _SplitRows(nl.NKIObject):
+    """This core's share of the odd head two LNC cores split by query rows.
+
+    With an odd head count, core 0 would own one head more than core 1. In the ring, the cores
+    instead take half of that head's 128-row query groups each, core 0 the first half: query rows
+    are independent and every core reads every head's K/V, so the split is exact. Core 0 transposed
+    the head's Q and assembled its bound c in the prologue; this core copies its rows of both into
+    private HBM, which the base kernel then reads as a whole head of ``rows`` queries.
+    """
+
+    def __init__(self, q_transposed, c_row, head, shard_id, num_token_groups, seqlen):
+        first_groups = num_token_groups // 2
+        group_start = 0 if shard_id == 0 else first_groups
+        self.head = head
+        self.num_groups = first_groups if shard_id == 0 else num_token_groups - first_groups
+        self.row_start = group_start * _P
+        self.rows = min(seqlen, (group_start + self.num_groups) * _P) - self.row_start
+        head_dim = q_transposed.shape[1]
+        self.q = nl.ndarray(
+            (1, head_dim, self.rows), dtype=q_transposed.dtype, buffer=nl.private_hbm, name="cm_q_split"
+        )
+        self.c = nl.ndarray((1, self.num_groups * _P), dtype=c_row.dtype, buffer=nl.private_hbm, name="cm_c_split")
+        nisa.dma_copy(dst=self.q[0], src=q_transposed[head][:, self.row_start : self.row_start + self.rows])
+        nisa.dma_copy(dst=self.c[0], src=c_row[head][self.row_start : self.row_start + self.num_groups * _P])
+
+
+def _fold_split_rows(
+    split,
+    k_buf,
+    v_buf,
+    acc_slot,
+    o_aug_acc_sb,
+    num_token_groups,
+    head_dim,
+    softmax_scale,
+    is_accumulate_step,
+    kv_pad_rows=0,
+    resident_kv=False,
+):
+    """_partial_attention_into_acc for this core's rows of the split head (see _SplitRows)."""
+    head_slice = slice(split.head, split.head + 1)
+    _attention_const_max_partial(
+        split.q,
+        k_buf[head_slice],
+        v_buf[head_slice],
+        o_aug_acc_sb,
+        split.c,
+        softmax_scale=softmax_scale,
+        aug_col_base=acc_slot * num_token_groups * (head_dim + 1),
+        is_accumulate_step=is_accumulate_step,
+        kv_pad_rows=kv_pad_rows,
+        num_shifted_buffers=_num_shifted_buffers(),
+        kv_roots=(k_buf, v_buf, split.head) if resident_kv else None,
+    )
 
 
 def _partial_attention_into_acc(
@@ -818,6 +984,7 @@ def _partial_attention_into_acc(
     is_accumulate_step,
     c_row_hbm,
     kv_pad_rows=0,
+    resident_kv=False,
 ):
     """Fold one partial attention over heads [head_start, head_start+head_count) into the resident
     SBUF accumulator, starting at compacted slot `acc_slot` (init when is_accumulate_step=False,
@@ -826,6 +993,8 @@ def _partial_attention_into_acc(
     Single source of truth for the accumulator column math shared by the partial and last ring
     steps. The partial step folds a whole owned run in one call (head_count == run length); the last
     step calls it per head (head_count == 1) so it can interleave the normalize+write between heads.
+    With resident_kv, each head's K and [V|1] are loaded into SBUF once and read there by all its
+    Q-blocks (kv_roots in _attention_const_max_partial).
     """
     head_slice = slice(head_start, head_start + head_count)
     _attention_const_max_partial(
@@ -838,6 +1007,8 @@ def _partial_attention_into_acc(
         aug_col_base=acc_slot * num_token_groups * (head_dim + 1),
         is_accumulate_step=is_accumulate_step,
         kv_pad_rows=kv_pad_rows,
+        num_shifted_buffers=_num_shifted_buffers(),
+        kv_roots=(k_buf, v_buf, head_start) if resident_kv else None,
     )
 
 
@@ -859,9 +1030,13 @@ def _run_last_step_and_normalize(
     allocator,
     c_row_hbm,
     kv_pad_rows=0,
+    num_pad_keys=0,
+    resident_kv=False,
+    split=None,
+    tp_out=False,
 ):
     """Last ring step: fold each head's attention into the accumulator, then immediately
-    normalize + write that head — interleaved per head.
+    normalize + write that head — interleaved per head. A ``split`` share follows the runs.
 
     A separate whole-tensor normalize pass runs fully exposed after all compute (the DMA
     tail). By interleaving per head, head h's normalize+output-write (Vector + DMA, reading
@@ -894,6 +1069,7 @@ def _run_last_step_and_normalize(
                 is_accumulate_step,
                 c_row_hbm,
                 kv_pad_rows,
+                resident_kv,
             )
             _normalize_one_batch(
                 o_aug_acc_sb,
@@ -907,8 +1083,40 @@ def _run_last_step_and_normalize(
                 lse_dtype,
                 allocator,
                 c_row_hbm[head_idx],
+                num_pad_keys,
+                tp_out=tp_out,
             )
             acc_slot += 1
+    if split is not None:
+        _fold_split_rows(
+            split,
+            k_buf,
+            v_buf,
+            acc_slot,
+            o_aug_acc_sb,
+            num_token_groups,
+            head_dim,
+            softmax_scale,
+            is_accumulate_step,
+            kv_pad_rows,
+            resident_kv,
+        )
+        _normalize_one_batch(
+            o_aug_acc_sb,
+            acc_slot * num_token_groups * (head_dim + 1),
+            o_out[split.head],
+            None,
+            head_dim,
+            split.num_groups,
+            split.rows,
+            False,
+            lse_dtype,
+            allocator,
+            split.c[0],
+            num_pad_keys,
+            row_offset=split.row_start,
+            tp_out=tp_out,
+        )
 
 
 def _run_partial_step(
@@ -923,6 +1131,8 @@ def _run_partial_step(
     runs,
     c_row_hbm,
     kv_pad_rows=0,
+    resident_kv=False,
+    split=None,
 ):
     """Per-step attention folding its output straight into the resident SBUF accumulator.
 
@@ -951,8 +1161,265 @@ def _run_partial_step(
             is_accumulate_step,
             c_row_hbm,
             kv_pad_rows,
+            resident_kv,
         )
         acc_slot += run.count
+    if split is not None:
+        _fold_split_rows(
+            split,
+            k_buf,
+            v_buf,
+            acc_slot,
+            o_aug_acc_sb,
+            num_token_groups,
+            head_dim,
+            softmax_scale,
+            is_accumulate_step,
+            kv_pad_rows,
+            resident_kv,
+        )
+
+
+# Pieces per head of the rolled path's private K/V copy. As one dma_copy per head, a ring step's
+# whole copy (Wan2.2 720p: 10 x 2.4 MB per core) lands on a single DMA ring at ~38 GB/s while the
+# other rings idle, and the step's first loop entry waits ~0.65 ms for it.
+_STAGE_KV_PIECES = 8
+
+
+class _RolledBuffers(nl.NKIObject):
+    """Private-HBM working set of the rolled path for the heads THIS core owns (one contiguous run).
+
+    The rolled base kernel's loop body may read only private HBM: a shared-HBM read inside an
+    nl.fori_loop needs a core barrier there. So Q and the bound c are copied once, K/V once per ring
+    step (double-buffered so step s+1's copy can overlap step s), and the output is written to a
+    private buffer and copied out after the last step. The cross-step accumulator lives here too.
+    Slot s of every buffer is global head head_offset + s. The accumulator and the private output
+    """
+
+    def __init__(self, q_transposed, c_row, o, num_owned, head_offset, head_dim, seqlen, seq_padded, k_dtype, v_dtype, tp_out=False):
+        rows = c_row.shape[1]
+        self.seqlen = seqlen
+        self.seq_padded = seq_padded
+        self.o_shared = o
+        self.head_offset = head_offset
+        self.num_owned = num_owned
+        self.slots = list(range(num_owned))
+        self.q = nl.ndarray(
+            (num_owned, head_dim, seqlen), dtype=q_transposed.dtype, buffer=nl.private_hbm, name="cm_q_priv"
+        )
+        self.c = nl.ndarray((num_owned, rows), dtype=c_row.dtype, buffer=nl.private_hbm, name="cm_c_priv")
+        self.acc = nl.ndarray(
+            (num_owned, rows, head_dim + 1), dtype=nl.float32, buffer=nl.private_hbm, name="cm_acc_priv"
+        )
+        # Same layout as the shared output, so storing it out is a plain copy either way.
+        self.o = nl.ndarray(
+            (num_owned, head_dim, seqlen) if tp_out else (num_owned, seqlen, head_dim),
+            dtype=o.dtype, buffer=nl.private_hbm, name="cm_o_priv"
+        )
+        self.k = []
+        self.v = []
+        for buf_idx in range(2):
+            self.k.append(
+                nl.ndarray(
+                    (num_owned, head_dim, seq_padded), dtype=k_dtype, buffer=nl.private_hbm, name=f"cm_k_priv_{buf_idx}"
+                )
+            )
+            self.v.append(
+                nl.ndarray(
+                    (num_owned, seq_padded, head_dim), dtype=v_dtype, buffer=nl.private_hbm, name=f"cm_v_priv_{buf_idx}"
+                )
+            )
+        for slot in self.slots:
+            nisa.dma_copy(dst=self.q[slot], src=q_transposed[head_offset + slot])
+            nisa.dma_copy(dst=self.c[slot], src=c_row[head_offset + slot])
+
+    def stage_kv(self, k_buf, v_buf, step_idx):
+        """Copy this step's K/V for the owned heads into private buffer ``step_idx % 2``."""
+        k_priv = self.k[step_idx % 2]
+        v_priv = self.v[step_idx % 2]
+        piece = div_ceil(self.seq_padded, _STAGE_KV_PIECES)
+        for slot in self.slots:
+            head = self.head_offset + slot
+            for start in range(0, self.seq_padded, piece):
+                end = min(start + piece, self.seq_padded)
+                nisa.dma_copy(dst=k_priv[slot][:, start:end], src=k_buf[head][:, start:end])
+                nisa.dma_copy(dst=v_priv[slot][start:end, :], src=v_buf[head][start:end, :])
+        return k_priv, v_priv
+
+    def store_output(self):
+        """Copy the normalized output of the owned heads to the shared output tensor."""
+        for slot in self.slots:
+            nisa.dma_copy(dst=self.o_shared[self.head_offset + slot], src=self.o[slot])
+
+
+def _rolled_step(
+    bufs, k_priv, v_priv, step_idx, q_plan, softmax_scale, is_first_step, is_last_step, kv_pad_rows,
+    num_pad_keys, emit_static=True, emit_loops=True, tp_out=False,
+):
+    """One ring step of the rolled path over this step's private K/V (or one of its two parts)."""
+    q_group, head_start, first_head_start = q_plan
+    if step_idx == 0:
+        head_start = first_head_start
+    _attention_const_max_hbm_acc(
+        bufs.q,
+        k_priv,
+        v_priv,
+        bufs.acc,
+        bufs.c,
+        bufs.o,
+        bufs.slots,
+        q_group,
+        softmax_scale=softmax_scale,
+        is_first_step=is_first_step,
+        is_last_step=is_last_step,
+        kv_pad_rows=kv_pad_rows,
+        sum_clamp=_SUM_CLAMP,
+        num_pad_keys=num_pad_keys,
+        head_start=head_start,
+        emit_static=emit_static,
+        emit_loops=emit_loops,
+        tp_out=tp_out,
+    )
+
+
+def _run_ring_rolled(
+    kv_bufs,
+    k_bufs,
+    v_bufs,
+    num_kv_buf,
+    num_workers,
+    prefetch_depth,
+    chunk_start,
+    chunk_end,
+    replica_group,
+    bufs,
+    q_plan,
+    softmax_scale,
+    kv_pad_rows,
+    num_pad_keys,
+    tp_out=False,
+):
+    """The full ring for the rolled path, mirroring the driver's step loop.
+
+    The caller has already issued the first prefetch_depth permutes. Collectives stay here, outside
+    any nl.fori_loop; the rolled loops live inside each step's base-kernel call.
+
+    Entering a loop waits for all in-flight transfers, so each step orders its work as: issue
+    the permute for a later step and the private copy of the NEXT step's K/V, run the static
+    Q-blocks (the only compute those transfers can overlap), then the loops. The next step's copy
+    reads a ring buffer whose permute was issued prefetch_depth steps back and has finished by now
+    (an earlier step's loop entry waited for it). Step 0 is the exception: step 1's permute is
+    still in flight, so its copy is issued after step 0's static blocks rather than ahead of them.
+    """
+    last_step = num_workers - 1
+    k_priv, v_priv = bufs.stage_kv(k_bufs[0], v_bufs[0], 0)
+    _rolled_step(
+        bufs, k_priv, v_priv, 0, q_plan, softmax_scale, True, last_step == 0, kv_pad_rows, num_pad_keys,
+        emit_loops=False, tp_out=tp_out,
+    )
+    next_kv = (k_priv, v_priv)
+    if last_step >= 1:
+        next_kv = bufs.stage_kv(k_bufs[1 % num_kv_buf], v_bufs[1 % num_kv_buf], 1)
+    _rolled_step(
+        bufs, k_priv, v_priv, 0, q_plan, softmax_scale, True, last_step == 0, kv_pad_rows, num_pad_keys,
+        emit_static=False, tp_out=tp_out,
+    )
+    step_idx = 0
+    for ring_step in nl.sequential_range(1, num_workers):
+        step_idx += 1
+        k_priv, v_priv = next_kv
+        produce_step = step_idx + prefetch_depth
+        if produce_step <= last_step:
+            _issue_ring_permute(
+                kv_bufs, k_bufs, v_bufs, (produce_step - 1) % num_kv_buf, produce_step % num_kv_buf,
+                chunk_start, chunk_end, replica_group,
+            )
+        is_last = step_idx == last_step
+        # Left to the scheduler, the copy's triggers sink behind every static block's DMAs, so it
+        # starts after the static blocks; no_reorder (allowed here, outside any loop) issues it first.
+        with nl.no_reorder():
+            if step_idx + 1 <= last_step:
+                next_kv = bufs.stage_kv(
+                    k_bufs[(step_idx + 1) % num_kv_buf], v_bufs[(step_idx + 1) % num_kv_buf], step_idx + 1
+                )
+            _rolled_step(
+                bufs, k_priv, v_priv, step_idx, q_plan, softmax_scale, False, is_last, kv_pad_rows, num_pad_keys,
+                emit_loops=False, tp_out=tp_out,
+            )
+        _rolled_step(
+            bufs, k_priv, v_priv, step_idx, q_plan, softmax_scale, False, is_last, kv_pad_rows, num_pad_keys,
+            emit_static=False, tp_out=tp_out,
+        )
+    bufs.store_output()
+
+
+def _run_ring_static(
+    kv_bufs,
+    k_bufs,
+    v_bufs,
+    num_kv_buf,
+    num_workers,
+    prefetch_depth,
+    chunk_start,
+    chunk_end,
+    replica_group,
+    q_transposed,
+    c_row,
+    acc,
+    o,
+    owned_heads,
+    softmax_scale,
+    kv_pad_rows,
+    num_pad_keys,
+    tp_out=False,
+):
+    """The full ring with every Q-block emitted statically and the cross-step accumulator in HBM.
+
+    The same base kernel as the rolled path, _attention_const_max_hbm_acc, with no loop: each ring
+    step reads this step's ring buffer, Q and the bound c straight from shared HBM (only a loop body
+    needs private copies), folds into the per-core accumulator ``acc`` and, on the last step,
+    normalizes into ``o``. Keeping the accumulator in HBM instead of SBUF leaves SBUF for each head's
+    resident K and [V|1] (see _attention_const_max_hbm_acc) and needs no head chunking, so the ring
+    runs once for all heads and both LNC cores stay busy through it.
+
+    The caller has already issued the first prefetch_depth permutes; like the unrolled driver, each
+    later step issues the permute for step + prefetch_depth before its attention.
+    """
+    last_step = num_workers - 1
+
+    def _step(step_idx):
+        consume_idx = step_idx % num_kv_buf
+        _attention_const_max_hbm_acc(
+            q_transposed,
+            k_bufs[consume_idx],
+            v_bufs[consume_idx],
+            acc,
+            c_row,
+            o,
+            owned_heads,
+            1,  # q_group: nothing is rolled
+            softmax_scale=softmax_scale,
+            is_first_step=step_idx == 0,
+            is_last_step=step_idx == last_step,
+            kv_pad_rows=kv_pad_rows,
+            sum_clamp=_SUM_CLAMP,
+            num_pad_keys=num_pad_keys,
+            # At least every full Q-block static, so nothing is rolled into a loop.
+            head_start=q_transposed.shape[2],
+            tp_out=tp_out,
+        )
+
+    _step(0)
+    step_idx = 0
+    for ring_step in nl.sequential_range(1, num_workers):
+        step_idx += 1
+        produce_step = step_idx + prefetch_depth
+        if produce_step <= last_step:
+            _issue_ring_permute(
+                kv_bufs, k_bufs, v_bufs, (produce_step - 1) % num_kv_buf, produce_step % num_kv_buf,
+                chunk_start, chunk_end, replica_group,
+            )
+        _step(step_idx)
 
 
 @nki.jit
@@ -966,6 +1433,9 @@ def ring_attention_const_max_fwd(
     training: bool = False,
     lse_dtype: nki.dtype = nl.float32,
     kv_prefetch_depth: int = 2,
+    num_pad_keys: int = 0,
+    fuse_kv_permute: bool = False,
+    tp_out: bool = False,
 ):
     """Fixed-max ring attention forward (non-causal) built on `attention_const_max`.
 
@@ -973,6 +1443,10 @@ def ring_attention_const_max_fwd(
     collective-permute overlaps the compute. The softmax max is the per-ROW runtime bound
     c_i = softmax_scale · ‖q_i‖ · max_j‖k_j‖ (Cauchy–Schwarz L2 bound), one value per query row,
     computed in the prologue and static across the ring. The ring reduction is pure addition.
+
+    Uses six softmax `shifted` slots on trn3, loads resident V by tile, splits an odd head's query
+    rows across two LNC cores and can emit the output d-major (`tp_out`). Lite's NKI cache hashes
+    only this entry point's source, so edit this line when a nested helper changes.
 
     Dimensions:
         b: batch, h: heads (MHA; q_h == k_h), d: head dim (must be 128),
@@ -992,6 +1466,12 @@ def ring_attention_const_max_fwd(
         lse_dtype (nki.dtype): LSE output dtype. Default fp32.
         kv_prefetch_depth (int): Ring steps ahead to launch the K/V permutes. Clamped to
             [1, num_workers-1].
+        num_pad_keys (int): Keys in the whole ring whose K and V the caller zeroed, e.g. sequence
+            padding. They drop out of every row's softmax exactly. Default 0.
+        fuse_kv_permute (bool): Hold each ring buffer as one joint K|V tensor and rotate it with one
+            collective-permute per ring step when a head chunk spans every head. Default False.
+        tp_out (bool): Emit the output d-major, [b, h, d, seqlen], the layout the o-projection
+            kernels consume. Default False (token-major [b, h, seqlen, d]).
 
     Numerics of the bound. Output is mathematically invariant to c — a uniform over-estimate rescales
     every probability in a row by one common factor that cancels in o = SUM(PV)/SUM(P) — so slack in
@@ -1008,13 +1488,14 @@ def ring_attention_const_max_fwd(
     below what the bf16 PSUM scores already carry.
 
     Returns:
-        o (nl.NkiTensor): [b, h, seqlen, d], attention output.
+        o (nl.NkiTensor): [b, h, seqlen, d], attention output; [b, h, d, seqlen] with tp_out.
         lse (nl.NkiTensor): [b, h, 128, ceil(seqlen/128)], log-sum-exp (if training).
 
     Notes:
         - Non-causal only. Requires Trainium2 or later.
         - MHA only (q_h == k_h; broadcast before calling).
-        - Supports LNC1 and LNC2 (sharded on batch*heads).
+        - Supports LNC1 and LNC2 (sharded on batch*heads; an odd head's query rows split across the
+          two cores in the ring, see _SplitRows).
     """
     kernel_assert(nisa.get_nc_version() > nisa.nc_version.gen2, "ring_attention_const_max_fwd not supported on trn1")
 
@@ -1059,7 +1540,11 @@ def ring_attention_const_max_fwd(
     v = v.reshape((batch, seqlen, q_heads * head_dim))
 
     # Final outputs
-    o = nl.ndarray((batch_heads, seqlen, head_dim), dtype=q.dtype, buffer=nl.shared_hbm)
+    o = nl.ndarray(
+        (batch_heads, head_dim, seqlen) if tp_out else (batch_heads, seqlen, head_dim),
+        dtype=q.dtype,
+        buffer=nl.shared_hbm,
+    )
     lse = None
     if training:
         lse = nl.ndarray((batch_heads, _P, num_token_groups), dtype=lse_dtype, buffer=nl.shared_hbm)
@@ -1074,12 +1559,40 @@ def ring_attention_const_max_fwd(
     # Contiguous head runs this LNC shard owns
     runs = _shard_batch_runs(batch_heads, num_heads_per_shard, head_offset, has_remainder, shard_id)
 
+    # Trace-size guard. Every attention loop is unrolled at trace time, and past ~1M instructions the
+    # serialized BIR body overflows its uint32 size (see choose_q_group; Wan2.2 1080p is ~4.4M). Then
+    # the base kernel's Q-block loop is rolled with nl.fori_loop (_attention_const_max_hbm_acc). The
+    # loop index is a runtime value, so each iteration DMAs its Q-blocks' cross-step accumulators by
+    # that index into a fixed SBUF staging tile and back. The accumulators stay in HBM because at
+    # 1080p they are ~54 MB per core, which would need head chunking to fit in SBUF. The loop reads
+    # only this core's private-HBM copies of Q, c, K and V.
+    #
+    # Only roll when batch*heads splits evenly across the LNC cores. Each core runs one Q-block loop
+    # per head it owns, and on LNC2 both cores must run the same number of fori_loop iterations; an
+    # uneven split (5 heads -> 3 + 2) cannot. Those shapes keep every Q-block static.
+    q_plan = None if has_remainder else choose_q_group(batch_heads, num_workers, seqlen, seq_padded)
+    rolled = q_plan is not None
+    if rolled:
+        kernel_assert(not training, "ring attention at this seqlen rolls its Q-block loop, which supports training=False only")
+
     # Collective-permute KV buffer ring
     prefetch_depth = min(max(kv_prefetch_depth, 1), max(num_workers - 1, 1))
     num_kv_buf = prefetch_depth + 1
+    kv_bufs = []
     k_bufs = []
     v_bufs = []
     for buf_idx in range(num_kv_buf):
+        if fuse_kv_permute:
+            kv_buf = nl.ndarray(
+                (2, batch_heads, head_dim * seq_padded),
+                dtype=k.dtype,
+                buffer=nl.shared_hbm,
+                name=f"cm_kv_buf_{buf_idx}",
+            )
+            kv_bufs.append(kv_buf)
+            k_bufs.append(kv_buf[0].reshape((batch_heads, head_dim, seq_padded)))
+            v_bufs.append(kv_buf[1].reshape((batch_heads, seq_padded, head_dim)))
+            continue
         k_bufs.append(
             nl.ndarray(
                 (batch_heads, head_dim, seq_padded), dtype=k.dtype, buffer=nl.shared_hbm, name=f"cm_k_buf_{buf_idx}"
@@ -1093,9 +1606,10 @@ def ring_attention_const_max_fwd(
 
     replica_group = ReplicaGroup(replica_groups)
 
-    # Resident SBUF accumulator (unnormalized output + raw sum_exp, merged). Every ring step's
-    # partial attention folds its [Σ P·V | Σ P·1] straight from PSUM into this tile (init on step 0,
-    # += after), so there is NO per-step HBM round-trip and NO separate cross-step reduction pass.
+    # Resident SBUF accumulator (unnormalized output + raw sum_exp, merged; not with hbm_acc below).
+    # Every ring step's partial attention folds its [Σ P·V | Σ P·1] straight from PSUM into this tile
+    # (init on step 0, += after), so there is NO per-step HBM round-trip and NO separate cross-step
+    # reduction pass.
     # Layout mirrors the PSUM source: 128 partitions (query rows within a group) ×
     # (batch_heads·num_token_groups) groups, each group carrying (head_dim+1) contiguous columns —
     # head_dim output columns followed by 1 sum column — so the whole fold is a single PSUM→SBUF op.
@@ -1121,14 +1635,45 @@ def ring_attention_const_max_fwd(
     # otherwise chunk at the budget. They differ only on LNC>1 (on LNC1 max_owned == batch_heads).
     chunk_width = batch_heads if max_owned <= heads_per_chunk else heads_per_chunk
 
+    # Where to keep the cross-ring-step accumulator. In SBUF when every owned head's accumulator fits
+    # next to one head's resident K and [V|1] (Wan2.2 480p): then each fold is one PSUM->SBUF op.
+    # Otherwise in HBM (_attention_const_max_hbm_acc, Wan2.2 720p and 1080p), which leaves SBUF for
+    # the resident K/V and needs no head chunking, so the ring runs once over all heads. Training
+    # (LSE output) keeps the SBUF accumulator, chunked by heads if needed, without resident K/V.
+    sbuf_resident_kv = (
+        not training
+        and not rolled
+        and _sbuf_acc_fits_resident_kv(max_owned, num_token_groups, head_dim, seq_padded)
+    )
+    hbm_acc = not training and not sbuf_resident_kv
+    if hbm_acc:
+        # The accumulator is in HBM, so the SBUF budget no longer limits the heads per chunk.
+        chunk_width = batch_heads
+    # The SBUF-accumulator ring over one chunk splits an odd head by query rows (see _SplitRows),
+    # so both cores do the same work; the prologue keeps it on core 0.
+    split_odd_head = (
+        has_remainder
+        and num_shards == 2
+        and not training
+        and not rolled
+        and not hbm_acc
+        and chunk_width == batch_heads
+        and num_token_groups >= 2
+    )
+    ring_runs = runs
+    if split_odd_head:
+        ring_runs = [_HeadRange(head_offset, num_heads_per_shard)] if num_heads_per_shard else []
+
     # Self-maintained SBUF: the driver owns its allocations explicitly on one bump allocator —
     # the persistent buffer (o_aug_acc) is allocated first and lives the whole ring; every transient
     # (transpose scratch, c-row assembly, per-head normalize) is bump-allocated ABOVE it and freed on
     # exit by its helper (see the set_current_address calls).
     allocator = ModularAllocator(initial_address=0)
-    o_aug_acc_sb = allocator.alloc_sbuf_tensor(
-        shape=(_P, acc_heads * num_token_groups * (head_dim + 1)), dtype=nl.float32
-    )
+    o_aug_acc_sb = None
+    if not hbm_acc:
+        o_aug_acc_sb = allocator.alloc_sbuf_tensor(
+            shape=(_P, acc_heads * num_token_groups * (head_dim + 1)), dtype=nl.float32
+        )
 
     # L2 bound tensors:
     #   q_sumsq_sb — the FULL per-token ‖q_i‖², resident in SBUF as one [128, num_token_groups] tile per
@@ -1258,6 +1803,28 @@ def ring_attention_const_max_fwd(
         allocator,
     )
     allocator.set_current_address(q_sumsq_ckpt)  # free the resident q_sumsq tiles before the ring
+    split = None
+    if split_odd_head:
+        # The odd head is the last one, which _shard_batch_runs gives core 0's prologue. Core 1
+        # reads its c, which core 0 assembled; its q_transposed is behind the barrier above.
+        nisa.core_barrier(c_row, (0, 1))
+        split = _SplitRows(q_transposed, c_row, batch_heads - 1, shard_id, num_token_groups, seqlen)
+
+    rolled_bufs = None
+    static_acc = None
+    owned_heads = []
+    if rolled:
+        rolled_bufs = _RolledBuffers(
+            q_transposed, c_row, o, num_heads_per_shard, head_offset, head_dim, seqlen, seq_padded, k.dtype, v.dtype, tp_out
+        )
+    elif hbm_acc:
+        # Indexed by global head like every other root tensor; each core touches only the heads it owns.
+        static_acc = nl.ndarray(
+            (batch_heads, seq_padded, head_dim + 1), dtype=nl.float32, buffer=nl.private_hbm, name="cm_acc_static"
+        )
+        for run in runs:
+            for head_idx in range(run.start, run.end):
+                owned_heads.append(head_idx)
 
     # ── Head-chunk loop: run the FULL ring for one chunk of heads at a time ──
     # The chunk-sized accumulator (o_aug_acc_sb) is reused across chunks, bounding SBUF.
@@ -1287,22 +1854,58 @@ def ring_attention_const_max_fwd(
     for chunk in _head_chunks(batch_heads, chunk_width):
         chunk_start = chunk.start
         chunk_end = chunk.end
-        chunk_runs = _intersect_runs(runs, chunk_start, chunk_end)
+        chunk_runs = _intersect_runs(ring_runs, chunk_start, chunk_end)
 
         # ── Ring step 0: local K/V into the accumulators directly ──
         # Hoist the first prefetch_depth permutes (this chunk's [chunk_start:chunk_end] slice) to
         # overlap step 0.
         if num_workers > 1:
             for prefetch_step in range(1, prefetch_depth + 1):
-                _issue_kv_permute(
-                    k_bufs[(prefetch_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                    k_bufs[prefetch_step % num_kv_buf][chunk_start:chunk_end],
-                    v_bufs[(prefetch_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                    v_bufs[prefetch_step % num_kv_buf][chunk_start:chunk_end],
-                    replica_group,
+                _issue_ring_permute(
+                    kv_bufs, k_bufs, v_bufs, (prefetch_step - 1) % num_kv_buf, prefetch_step % num_kv_buf,
+                    chunk_start, chunk_end, replica_group,
                 )
 
-        if num_workers == 1:
+        if rolled:
+            _run_ring_rolled(
+                kv_bufs,
+                k_bufs,
+                v_bufs,
+                num_kv_buf,
+                num_workers,
+                prefetch_depth,
+                chunk_start,
+                chunk_end,
+                replica_group,
+                rolled_bufs,
+                q_plan,
+                softmax_scale,
+                kv_pad_rows,
+                num_pad_keys,
+                tp_out,
+            )
+        elif hbm_acc:
+            _run_ring_static(
+                kv_bufs,
+                k_bufs,
+                v_bufs,
+                num_kv_buf,
+                num_workers,
+                prefetch_depth,
+                chunk_start,
+                chunk_end,
+                replica_group,
+                q_transposed,
+                c_row,
+                static_acc,
+                o,
+                owned_heads,
+                softmax_scale,
+                kv_pad_rows,
+                num_pad_keys,
+                tp_out,
+            )
+        elif num_workers == 1:
             # Single ring step is also the last: fold (init) + normalize interleaved per head,
             # so each head's output-write hides behind the next head's attention compute.
             _run_last_step_and_normalize(
@@ -1323,6 +1926,10 @@ def ring_attention_const_max_fwd(
                 allocator,
                 c_row,
                 kv_pad_rows=kv_pad_rows,
+                num_pad_keys=num_pad_keys,
+                resident_kv=sbuf_resident_kv,
+                split=split,
+                tp_out=tp_out,
             )
         else:
             # Ring step 0 initializes the SBUF accumulator (is_accumulate_step=False).
@@ -1338,6 +1945,8 @@ def ring_attention_const_max_fwd(
                 chunk_runs,
                 c_row,
                 kv_pad_rows=kv_pad_rows,
+                resident_kv=sbuf_resident_kv,
+                split=split,
             )
 
             # ── Ring steps 1..num_workers-1: partial attention folded into the accumulator ──
@@ -1350,12 +1959,9 @@ def ring_attention_const_max_fwd(
                 # the attention, so it overlaps compute. Buffer math uses the Python counter.
                 produce_step = step_idx + prefetch_depth
                 if produce_step <= num_workers - 1:
-                    _issue_kv_permute(
-                        k_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                        k_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                        v_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                        v_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                        replica_group,
+                    _issue_ring_permute(
+                        kv_bufs, k_bufs, v_bufs, (produce_step - 1) % num_kv_buf, produce_step % num_kv_buf,
+                        chunk_start, chunk_end, replica_group,
                     )
 
                 if step_idx == num_workers - 1:
@@ -1380,6 +1986,10 @@ def ring_attention_const_max_fwd(
                         allocator,
                         c_row,
                         kv_pad_rows=kv_pad_rows,
+                        num_pad_keys=num_pad_keys,
+                        resident_kv=sbuf_resident_kv,
+                        split=split,
+                        tp_out=tp_out,
                     )
                 else:
                     # Fold this step's output straight into the resident SBUF accumulator (+=).
@@ -1395,9 +2005,13 @@ def ring_attention_const_max_fwd(
                         chunk_runs,
                         c_row,
                         kv_pad_rows=kv_pad_rows,
+                        resident_kv=sbuf_resident_kv,
+                        split=split,
                     )
 
-    o = o.reshape((batch, q_heads, seqlen, head_dim))
+    o = o.reshape(
+        (batch, q_heads, head_dim, seqlen) if tp_out else (batch, q_heads, seqlen, head_dim)
+    )
     if training:
         lse = lse.reshape((batch, q_heads, _P, num_token_groups))
         return o, lse

@@ -993,8 +993,9 @@ class NDSlice(nl.NKIObject):
         transpose_axes: Optional[tuple] = None,
         pattern_override: Optional[list] = None,
         out_shape: Optional[tuple[int, ...]] = None,
+        sbuf_allocator=None,
     ):
-        """stream(dim=None, buffer_count=2, dtype=None, transpose=False, transpose_axes=None, pattern_override=None, out_shape=None) -> BlockStream
+        """stream(dim=None, buffer_count=2, dtype=None, transpose=False, transpose_axes=None, pattern_override=None, out_shape=None, sbuf_allocator=None) -> BlockStream
 
         Create a rotating-buffer stream along ``dim`` that overlaps each step's DMA with
         the previous step's compute.
@@ -1028,6 +1029,8 @@ class NDSlice(nl.NKIObject):
                 per step (advanced). Requires ``out_shape``.
             out_shape (tuple[int, int] | None): The per-buffer SBUF shape. Required when
                 ``pattern_override`` is set.
+            sbuf_allocator (ModularAllocator | None): Allocate the rotating buffers from this
+                allocator (fixed SBUF addresses) instead of compiler-placed ``nl.ndarray``.
 
         Returns:
             BlockStream: The rotating-buffer pipeline, driven by ``stream.load(k)`` /
@@ -1139,6 +1142,7 @@ class NDSlice(nl.NKIObject):
             transpose_axes=transpose_axes,
             pattern_override=pattern_override,
             out_shape=out_shape,
+            sbuf_allocator=sbuf_allocator,
         )
 
     # ================================================================
@@ -1158,8 +1162,9 @@ class NDSlice(nl.NKIObject):
         pattern_override: Optional[list] = None,
         out_shape: Optional[tuple[int, ...]] = None,
         engine=None,
+        sbuf_allocator=None,
     ) -> "NDSlice":
-        """load(dtype=None, transpose=False, transpose_axes=None, dge_mode=None, oob_mode=None, oob_value=None, priority=None, dst=None, pattern_override=None, out_shape=None, engine=None) -> NDSlice
+        """load(dtype=None, transpose=False, transpose_axes=None, dge_mode=None, oob_mode=None, oob_value=None, priority=None, dst=None, pattern_override=None, out_shape=None, engine=None, sbuf_allocator=None) -> NDSlice
 
         Transfer this view's region from HBM to SBUF and return a view over the SBUF
         result.
@@ -1204,6 +1209,8 @@ class NDSlice(nl.NKIObject):
                 ``dge_mode``. Only ``nisa.engine.sync`` or ``nisa.engine.scalar`` pin a
                 specific engine, and only with ``dge_mode=nisa.dge_mode.hwdge``. Not
                 supported on the transpose path.
+            sbuf_allocator (ModularAllocator | None): Without ``dst``, allocate the default
+                non-transpose destination from this allocator (fixed SBUF address).
 
         Returns:
             NDSlice: A view over the freshly loaded (or caller-provided) SBUF buffer --
@@ -1307,6 +1314,15 @@ class NDSlice(nl.NKIObject):
         """
         assert self._grid.tile_size is not None
         assert isinstance(self._layout, HBMLayout), "load() is only valid on HBM views"
+        if sbuf_allocator is not None and dst is None:
+            assert not transpose and out_shape is None, (
+                "NDSlice.load: sbuf_allocator= supports only the default non-transpose layout"
+            )
+            dst = sbuf_allocator.alloc_sbuf_tensor(
+                shape=tuple(self._layout.sbuf_shape_for(self._grid)),
+                dtype=dtype if dtype is not None else self.dtype,
+                align_to=64,
+            )
         assert self._grid.n_batch_dims == 0, (
             "load() requires all batch dims to be consumed first (got "
             + str(self._grid.n_batch_dims)
@@ -2371,9 +2387,11 @@ class BlockStream(nl.NKIObject):
         transpose_axes=None,
         pattern_override=None,
         out_shape=None,
+        sbuf_allocator=None,
     ):
         self._view = view
         self._dim = dim
+        self._sbuf_allocator = sbuf_allocator
         self._step = view._layout.advance_step(view._grid, dim)
         self.count = view._grid.current_count(dim)
         self._buffer_count = buffer_count
@@ -2511,7 +2529,12 @@ class BlockStream(nl.NKIObject):
         slot_shape = self._slot_shape()
         buffers = []
         for i in range(self._buffer_count):
-            buffers.append(nl.ndarray(slot_shape, dtype=self._dtype, buffer=nl.sbuf))
+            if self._sbuf_allocator is None:
+                buffers.append(nl.ndarray(slot_shape, dtype=self._dtype, buffer=nl.sbuf))
+            else:
+                buffers.append(
+                    self._sbuf_allocator.alloc_sbuf_tensor(shape=tuple(slot_shape), dtype=self._dtype, align_to=64)
+                )
         return buffers
 
     # ================================================================

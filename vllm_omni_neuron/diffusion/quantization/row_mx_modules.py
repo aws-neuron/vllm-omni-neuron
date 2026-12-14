@@ -12,16 +12,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm_neuron.utils.weight_loader import scaled_bias_loader, set_weight_loader
 
-from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import (
-    DistributedRMSNorm,
-    WanCrossAttention,
-    WanSelfAttention,
-    _col_bias_loader,
+from vllm_omni_neuron.diffusion.attention.cp_attention import cp_self_attention
+from vllm_omni_neuron.diffusion.distributed.sequence_parallel import (
     sp_all_gather_seq,
     sp_entry,
     sp_exit,
     sp_reduce_scatter_seq,
-    wan_cp_self_attention,
+)
+from vllm_omni_neuron.diffusion.distributed.tp_loaders import (
+    col_bias_loader,
+    deinterleaved_fused_qkv_bias_loader,
+)
+from vllm_omni_neuron.diffusion.layers.rope_rotate_half import rope_rotate_half_caches
+from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import (
+    DistributedRMSNorm,
+    WanCrossAttention,
+    WanSelfAttention,
+    _install_qk_norm_gamma_loader,
 )
 
 from .row_mx_loaders import (
@@ -30,7 +37,6 @@ from .row_mx_loaders import (
     P_MAX,
     expanded_scalar_scale_loader,
     mlp_intermediate_tiles,
-    packed_fused_qkv_bias_loader,
     packed_fused_qkv_scale_loader,
     packed_fused_qkv_weight_loader,
     packed_mlp_down_weight_loader,
@@ -39,41 +45,12 @@ from .row_mx_loaders import (
     packed_out_proj_weight_loader,
     packed_projection_weight_loader,
     padded_out_proj_contraction,
-    qk_norm_gamma_loader,
 )
 
 _QKV_CTE_SEQUENCE_THRESHOLD = 96
 _QKV_SEQUENCE_ALIGNMENT = 4
 # MLP's intermediate MX quantizer operates on four-token groups; this also satisfies LNC2.
 _MLP_SEQUENCE_ALIGNMENT = 4
-
-
-def _rope_rotate_half_caches(rotary_emb, batch: int, head_dim: int):
-    """Build rotate-half cos/sin caches from Wan's interleaved RoPE frequencies.
-
-    Wan's ``freqs_cos`` / ``freqs_sin`` carry each of the ``head_dim // 2`` base angles duplicated
-    on adjacent (interleaved) lanes — ``[c0, c0, c1, c1, ...]``. The QKV CTE kernel's rotate-half
-    RoPE instead wants each base angle duplicated across the two halves — ``cat([base, base])`` —
-    where ``base`` is the distinct angles ``freqs[..., 0::2]``. Paired with the offline
-    ``deinterleave_perm`` on the Q/K weight/bias/gamma, rotate-half over the de-interleaved
-    channels reproduces Wan's interleaved RoPE.
-
-    Shape-preserving on the trailing ``head_dim`` axis; ``batch`` is accepted for the caller's
-    shaping contract (the caches are batch-independent). Returns ``(cos_cache, sin_cache)``.
-    """
-    freqs_cos, freqs_sin = rotary_emb
-    if freqs_cos.shape[-1] != head_dim or freqs_sin.shape[-1] != head_dim:
-        raise ValueError(
-            f"rotary_emb last dim must be head_dim={head_dim}, "
-            f"got cos={tuple(freqs_cos.shape)} sin={tuple(freqs_sin.shape)}"
-        )
-    # Mirror apply_rotary_emb_wan's base-angle extraction exactly: cos from even lanes, sin from
-    # odd lanes (they coincide for repeat_interleave'd freqs, but match Wan to be layout-robust).
-    base_cos = freqs_cos[..., 0::2]
-    base_sin = freqs_sin[..., 1::2]
-    cos_cache = torch.cat([base_cos, base_cos], dim=-1)
-    sin_cache = torch.cat([base_sin, base_sin], dim=-1)
-    return cos_cache, sin_cache
 
 
 def _fp8_parameter(*shape: int) -> nn.Parameter:
@@ -256,31 +233,6 @@ def _init_row_mx_output_projection(
     )
 
 
-def _install_qk_norm_gamma_loader(
-    module: nn.Module, *, deinterleave: bool, num_shards: int | None = None
-) -> None:
-    """Reshape ``norm_q``/``norm_k`` gamma to the kernel's ``[1, dim]`` row and load it that way.
-
-    The fused kernel takes the qk-norm gamma as a ``[1, dim]`` row: de-interleaved per head on the
-    fused rotate-half RoPE path (``deinterleave=True``, self-attention), plain row-reshaped
-    otherwise (``deinterleave=False``, cross-attention has no RoPE). Both transforms are constant in
-    the loaded weight, so do them once at checkpoint load via a weight loader (replacing
-    ``DistributedRMSNorm``'s plain sharding loader) rather than every forward.
-
-    ``num_shards`` matches the projection sharding: ``module.tp_size`` (default) shards the gamma
-    across the TP head split; ``1`` loads the full-width gamma on every rank (replicated
-    cross-attention, whose across-heads RMS norm is computed locally over all heads).
-    """
-    shards = module.tp_size if num_shards is None else num_shards
-    for norm in (module.norm_q, module.norm_k):
-        hidden_size = norm.weight.shape[0]
-        norm.weight = nn.Parameter(torch.ones(1, hidden_size), requires_grad=False)
-        set_weight_loader(
-            norm.weight,
-            qk_norm_gamma_loader(hidden_size, shards, module.head_dim, deinterleave),
-        )
-
-
 class WanSelfAttentionFP8(WanSelfAttention):
     """Self-attention with ROW_MX fused QKV and output projections."""
 
@@ -324,7 +276,7 @@ class WanSelfAttentionFP8(WanSelfAttention):
         )
         set_weight_loader(
             self.qkv_proj_bias,
-            packed_fused_qkv_bias_loader(self.q_size, self.kv_size, head_dim=self.head_dim),
+            deinterleaved_fused_qkv_bias_loader(self.q_size, self.kv_size, head_dim=self.head_dim),
         )
         # Load the qk-norm gammas de-interleaved (matching the de-interleaved Q/K weight) and shaped
         # [1, dim] for the kernel, once at load time (see _install_qk_norm_gamma_loader).
@@ -357,7 +309,7 @@ class WanSelfAttentionFP8(WanSelfAttention):
         fused_rope = rotary_emb is not None
         cos_cache = sin_cache = None
         if fused_rope:
-            cos_rh, sin_rh = _rope_rotate_half_caches(rotary_emb, batch, self.head_dim)
+            cos_rh, sin_rh = rope_rotate_half_caches(rotary_emb, self.head_dim)
             cos_cache = (
                 cos_rh.reshape(1, seq, self.head_dim).expand(batch, seq, self.head_dim).contiguous()
             )
@@ -392,7 +344,7 @@ class WanSelfAttentionFP8(WanSelfAttention):
         key = key.unflatten(2, (self.num_heads, self.head_dim))
         value = value.unflatten(2, (self.num_heads, self.head_dim))
 
-        attention = wan_cp_self_attention(
+        attention = cp_self_attention(
             query,
             key,
             value,
@@ -465,14 +417,14 @@ class WanCrossAttentionFP8(WanCrossAttention):
             )
             set_weight_loader(
                 getattr(self, f"{projection}_proj_bias"),
-                _col_bias_loader(full_contraction, 1),
+                col_bias_loader(full_contraction, 1),
             )
         _init_row_mx_output_projection(
             self, dim=dim, num_heads=num_heads, head_dim=head_dim, o_proj_num_shards=1
         )
         # o-proj bias is added once (no reduce-scatter to sum shard partials), so swap base's
         # reduce-scatter-scaled row bias loader for a plain full-bias loader.
-        set_weight_loader(self.o_proj_bias, _col_bias_loader(dim, 1))
+        set_weight_loader(self.o_proj_bias, col_bias_loader(dim, 1))
         _install_qk_norm_gamma_loader(self, deinterleave=False, num_shards=1)
 
     def _project_query(self, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -6,21 +6,67 @@ from __future__ import annotations
 import os
 
 from vllm.config import CompilationConfig, VllmConfig
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_neuron import envs
 from vllm_neuron.vllm.worker.neuron_worker import NeuronWorker, rendezvous_ccom_bootstrap
-from vllm_omni.diffusion.distributed.parallel_state import (
-    init_distributed_environment,
-    initialize_model_parallel,
-)
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.distributed.parallel_state import init_distributed_environment
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+from vllm_omni.experimental.ar_diffusion.engine import AR_DIFFUSION_MODEL_RUNNER_CLS
 from vllm_omni.platforms import current_omni_platform
 
-from vllm_omni_neuron.backend import uses_native_compilation_backend
 from vllm_omni_neuron.diffusion import ipc_compat
-from vllm_omni_neuron.diffusion.distributed.parallel_state import override_groups_with_physical_mesh
+from vllm_omni_neuron.diffusion.attention.backends.sdpa import install_neuron_sdpa_fallback
+from vllm_omni_neuron.diffusion.distributed.parallel_state import initialize_parallel_groups
 from vllm_omni_neuron.lite_compat import initialize as initialize_lite
 from vllm_omni_neuron.lite_compat import is_lite_runtime
+
+_installed = False
+
+
+def _pack_output_without_d2h_stream() -> None:
+    """Make the async output thread copy each output tensor on the current stream.
+
+    This patch applies to every model. It replaces ``pack_diffusion_output_shm`` of the
+    upstream worker module with a wrapper that drops the ``d2h_stream`` argument.
+    vLLM-Omni gives that side stream to the async output thread. Upstream copies each
+    tensor into pinned host memory with ``non_blocking=True`` on the stream. Neuron has no
+    pinned-memory allocator, so ``ipc_compat`` copies into pageable host memory and then
+    synchronizes the stream. ``NeuronOmniPlatform`` records no device event, so that copy
+    has no order against the compute stream. Without the stream, the thread copies with
+    ``.cpu()`` on the current stream. The bytes and the dtypes do not change.
+
+    The import of this module calls this function one time in each worker process. A
+    second call does nothing.
+
+    Example::
+
+        _pack_output_without_d2h_stream()
+    """
+    global _installed
+    if _installed:
+        return
+    _installed = True
+    from vllm_omni.diffusion.worker import diffusion_worker as upstream_worker
+
+    pack = getattr(upstream_worker, "pack_diffusion_output_shm", None)
+    if pack is None:
+        return
+
+    def _pack(output: object, d2h_stream: object = None) -> object:
+        del d2h_stream
+        return pack(output)
+
+    upstream_worker.pack_diffusion_output_shm = _pack
+
+
+_pack_output_without_d2h_stream()
+
+
+# Build the SDPA fallback of the attention layers from the Neuron backend. The upstream
+# fallback raises NotImplementedError on Neuron (see install_neuron_sdpa_fallback).
+install_neuron_sdpa_fallback()
 
 
 def _limit_lite_worker_threads() -> None:
@@ -38,6 +84,39 @@ def _limit_lite_worker_threads() -> None:
     torch.set_num_threads(1)
 
 
+def _select_ar_diffusion_runner(od_config, runner: str) -> None:
+    """Upstream's AR runner becomes the Neuron one; another subclass of it must derive from
+    the Neuron runner (upstream's GPU runner does not run on Neuron)."""
+    from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+    from vllm_omni_neuron.platform import NeuronOmniPlatform
+
+    if runner == AR_DIFFUSION_MODEL_RUNNER_CLS:
+        runner_cls = ARDiffusionModelRunner
+    else:
+        try:
+            runner_cls = resolve_obj_by_qualname(runner)
+        except Exception:  # noqa: BLE001 - upstream's own resolution reports a bad path
+            return
+    if not (isinstance(runner_cls, type) and issubclass(runner_cls, ARDiffusionModelRunner)):
+        return
+    neuron_runner = NeuronOmniPlatform.get_ar_diffusion_model_runner_cls()
+    try:
+        neuron_cls = resolve_obj_by_qualname(neuron_runner)
+    except Exception as error:
+        raise RuntimeError(
+            f"Cannot import the Neuron AR-Diffusion runner {neuron_runner} for {runner}; "
+            "upstream's GPU runner does not run on Neuron"
+        ) from error
+    if runner_cls is ARDiffusionModelRunner:
+        od_config.diffusion_model_runner_cls = neuron_runner
+    elif not issubclass(runner_cls, neuron_cls):
+        raise ValueError(
+            f"{runner} subclasses upstream's ARDiffusionModelRunner; on Neuron an AR-Diffusion "
+            f"runner must derive from {neuron_runner}"
+        )
+
+
 class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
     """DiffusionWorker subclass for AWS Neuron (Trainium/Inferentia).
 
@@ -52,6 +131,19 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
     """
 
     def init_device(self) -> None:
+        # DiffusionWorker.__init__ picks the model runner after init_device(): the upstream AR
+        # runner, explicit or declared by ARDiffusionEngine, becomes the Neuron AR runner here.
+        # Only real config values are resolved, as the upstream worker does (a non-string runner
+        # or engine_backend, e.g. a mocked config, keeps the platform runner).
+        runner = getattr(self.od_config, "diffusion_model_runner_cls", None)
+        if not (isinstance(runner, str) and runner):
+            runner = None
+            if isinstance(getattr(self.od_config, "engine_backend", None), (str, type)):
+                engine_cls = DiffusionEngine.resolve_engine_class(self.od_config)
+                runner = getattr(engine_cls, "default_diffusion_model_runner_cls", None)
+        if isinstance(runner, str) and runner:
+            _select_ar_diffusion_runner(self.od_config, runner)
+
         _limit_lite_worker_threads()
 
         # Output packing casts bfloat16 → float32 for NumPy; upstream does it
@@ -70,7 +162,7 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
         )
         self.vllm_config = vllm_config
 
-        native_compilation = uses_native_compilation_backend()
+        native_compilation = envs.is_native_backend()
         lite_runtime = is_lite_runtime()
 
         if not envs.VLLM_NEURON_CPU_MODE:
@@ -95,13 +187,12 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
                 os.environ["NEURON_RT_VISIBLE_CORES"] = str(visible_devices[self.local_rank])
                 # Clear XLA-specific env vars that interfere with the eager runtime
                 os.environ.pop("NEURON_LIBRARY_PATH", None)
-                # Also sets TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE; see initialize().
                 initialize_lite()
 
         self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
-        os.environ["MASTER_ADDR"] = "localhost"
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
         os.environ["MASTER_PORT"] = str(self.od_config.master_port)
         os.environ["LOCAL_RANK"] = str(self.local_rank)
         os.environ["RANK"] = str(self.rank)
@@ -109,9 +200,14 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
 
         self._patch_in_same_node_as_function()
 
+        # A loopback TCP rendezvous, so vLLM Neuron's port-hold patch applies: rank 0 binds the
+        # store at once (on another free port if a process on the host took this one between
+        # its choice and the bind) and the other ranks read the actual port from a rendezvous
+        # file, instead of a rank failing with EADDRINUSE.
         init_distributed_environment(
             world_size=self.od_config.parallel_config.world_size,
             rank=self.rank,
+            distributed_init_method=f"tcp://127.0.0.1:{self.od_config.master_port}",
             local_rank=self.local_rank,
             backend=envs.get_dist_backend(),
         )
@@ -139,7 +235,11 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
             torch.nn.functional.gelu = torch.ops.aten.gelu.default
 
         parallel_config = self.od_config.parallel_config
-        initialize_model_parallel(
+        # Builds the groups, rebuilds them on the Trn2 physical mesh when that layout
+        # applies (so Trn2 cfg-parallel collectives route to the right slots), then
+        # stamps the live groups' rank tensors for shard_select.
+        self._spmd_rank_tensors = initialize_parallel_groups(
+            self.device,
             data_parallel_size=parallel_config.data_parallel_size,
             cfg_parallel_size=parallel_config.cfg_parallel_size,
             sequence_parallel_size=parallel_config.sequence_parallel_size,
@@ -147,21 +247,6 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
             ring_degree=parallel_config.ring_degree,
             tensor_parallel_size=parallel_config.tensor_parallel_size,
             pipeline_parallel_size=parallel_config.pipeline_parallel_size,
-        )
-        # On the Trn2 64-core 8x8 fabric, rebuild TP/CP/CFG onto the physical-mesh
-        # layout so the live groups match the replica_groups registered for
-        # compilation (no-op on Trn3 and other non-mesh layouts). Without this,
-        # Trn2 cfg-parallel collectives route into the wrong slots and corrupt the
-        # output. Resolve the CP degree the same way initialize_model_parallel does
-        # (it defaults to ulysses*ring when sequence_parallel_size is unset). Upstream
-        # names this "sequence parallelism"; we use it as context parallelism (CP).
-        cp_size = parallel_config.sequence_parallel_size or (
-            (parallel_config.ulysses_degree or 1) * (parallel_config.ring_degree or 1)
-        )
-        override_groups_with_physical_mesh(
-            tp_size=parallel_config.tensor_parallel_size,
-            cp_size=cp_size,
-            cfg_size=parallel_config.cfg_parallel_size or 1,
         )
         init_workspace_manager(self.device)
 

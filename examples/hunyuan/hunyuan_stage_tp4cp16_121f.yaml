@@ -1,0 +1,31 @@
+# HunyuanVideo-1.5 on Neuron — the default 64-core configuration: TP4 x CP16, 480x848 / 121 frames.
+#
+# 50 steps is required, not a default: 480p_t2v_distilled is CFG-distilled but NOT step-distilled, and its
+# model card requires 50 steps for correct results. Lower --steps only for a quick functional check.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 480
+      width: 848
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+      # Sized so each CP16 ring permute (packed K/V: 6.6 MB at 121 frames, 12.6 MB at 241 frames) is one
+      # collective chunk: NRT moves a single-chunk permute as one direct DMA, and a larger one as a
+      # chunk-tiled copy staged through the channel buffer.
+      # 16 MiB is the smallest power of two covering 241 frames. NRT reads it once at init, so it must be
+      # set in the stage env.
+      env:
+        NEURON_RT_CC_CHUNK_SIZE: "16777216"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      parallel_config:
+        tensor_parallel_size: 4
+        # The CP degree (upstream reads it from this field); CP > 1 runs ring attention unless
+        # model_config.enable_ring_attention is false (K/V all-gather).
+        ring_degree: 16

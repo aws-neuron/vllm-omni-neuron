@@ -1,0 +1,23 @@
+# LTX-2 two-stage pipeline, TP4 x SP4 x GP4 (NeuronCores 0-63).
+# The model directory holds the checkpoint, the merged refine checkpoint and the spatial
+# upsampler (see vllm_omni_neuron/diffusion/models/ltx2/pipeline_ltx2_two_stage.py).
+stage_args:
+  - stage_id: 0
+    stage_type: diffusion
+    final_output: true
+    final_output_type: video
+    runtime:
+      process: true
+      devices: "0-63"
+      max_batch_size: 1
+    engine_args:
+      model_class_name: LTX2TwoStagePipeline
+      model_stage: diffusion
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+        # ulysses_degree is the LTX-2 SP size. Keep ring_degree 1. See
+        # examples/ltx2/ltx2_stage.yaml.
+        ulysses_degree: 4
+        ring_degree: 1
+        cfg_parallel_size: 4

@@ -15,6 +15,7 @@ from vllm_omni_neuron.lite_compat import (
     get_hbm_memory_gb,
     get_platform_target,
     is_lite_runtime,
+    is_trn3_platform,
 )
 
 
@@ -61,6 +62,11 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
         return "vllm_omni_neuron.diffusion.worker.diffusion_model_runner.NeuronDiffusionModelRunner"
 
     @classmethod
+    def get_ar_diffusion_model_runner_cls(cls) -> str:
+        """Runner for ``ARDiffusionEngine`` stages (``NeuronDiffusionWorker.init_device``)."""
+        return "vllm_omni_neuron.diffusion.ar_diffusion.runner.NeuronARDiffusionModelRunner"
+
+    @classmethod
     def supports_torch_inductor(cls) -> bool:
         return False
 
@@ -93,14 +99,15 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
     def get_device_count(cls) -> int:
         if envs.VLLM_NEURON_CPU_MODE:
             return 0
-        # vllm-omni 0.29 builds its PackagesEnvChecker while a module is still
-        # being imported, so this runs in every process — the engine before it
-        # spawns anything, and each worker before ``init_device()`` narrows
-        # NEURON_RT_VISIBLE_CORES to that worker's own core. Answer from whatever
-        # env var already scopes the process, so the import never has to reach
-        # the runtime: the runtime refuses to count cores at all when
-        # NEURON_VISIBLE_DEVICES is set without NEURON_RT_VISIBLE_CORES, and
-        # initializing it leases every core it can see.
+        # Count the devices visible to this process, as CUDA does under
+        # CUDA_VISIBLE_DEVICES. vllm-omni calls this at import time
+        # (``vllm_omni.diffusion.envs.PACKAGES_CHECKER``) in every process: the
+        # engine before it spawns workers, and each worker before
+        # ``init_device()`` narrows NEURON_RT_VISIBLE_CORES. Answering from the
+        # scoping env var keeps that import off the runtime, which refuses to
+        # count when NEURON_VISIBLE_DEVICES is set without
+        # NEURON_RT_VISIBLE_CORES and leases every core it can see once
+        # initialized.
         for env_var in (cls.device_control_env_var, "NEURON_RT_VISIBLE_CORES"):
             scoped = os.environ.get(env_var)
             if scoped:
@@ -149,6 +156,8 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
         """
         try:
             target = get_platform_target()
+            if is_trn3_platform(target):
+                target = "trn3"
             gb = get_hbm_memory_gb(target, default=24)
         except (RuntimeError, ImportError):
             gb = 24

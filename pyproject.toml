@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-omni-neuron"
-version = "0.29.0.0.2.0"
+version = "0.32.0.0.3.0"
 description = "vLLM-Omni Neuron backend plugin for diffusion model inference on AWS Trainium/Inferentia"
 license = "Apache-2.0"
 authors = [
@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dynamic = ["dependencies", "optional-dependencies"]
 
 [project.entry-points."vllm_omni.platform_plugins"]
@@ -43,14 +43,24 @@ markers = [
     "full: full variant (production shapes, all layers)",
 ]
 
+[tool.coverage.run]
+# NKI kernels run only on Neuron devices, so CPU unit tests cannot cover them. Reported
+# coverage is for the Python code that unit tests can reach.
+omit = ["vllm_omni_neuron/kernels/nkilib/*", "vllm_omni_neuron/kernels/nkilib_ltx2/*"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# NKI kernel source (const-max ring attention, MLP CTE, and NeuroTile) originating in
-# KaenaNeuronKernelLibrary — it follows that library's own conventions, so don't apply ours.
+# vllm_omni_neuron/kernels/nkilib and vllm_omni_neuron/kernels/nkilib_ltx2 hold NKI kernel sources
+# from KaenaNeuronKernelLibrary. They follow the conventions of that library, so ruff does not
+# check or format them.
 # third_party/VBench is a pinned submodule of upstream VBench, vendored verbatim so scores stay
 # comparable — linting it would force divergence from the tag we pin. Same reasoning as nkilib.
-extend-exclude = ["vllm_omni_neuron/kernels/nkilib", "third_party/VBench"]
+extend-exclude = [
+    "vllm_omni_neuron/kernels/nkilib",
+    "vllm_omni_neuron/kernels/nkilib_ltx2",
+    "third_party/VBench",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]

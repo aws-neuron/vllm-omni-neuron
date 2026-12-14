@@ -14,10 +14,12 @@
 # limitations under the License.
 #
 # Neuron-specific changes
-# 1. WanRMS_norm: replaced F.normalize with manual x * rsqrt(mean(x^2)).
+# 1. NeuronWanRMSNorm: replaced F.normalize with manual x * rsqrt(mean(x^2)).
 #    F.normalize generates a NaN-check (compare + select) that forces extra
 #    CROSS_LANE_REDUCE synchronization on GpSimd (~67us per call, ~25 calls
 #    in the decoder). The manual path eliminates the NaN guard entirely.
+#    Not named WanRMS_norm: vllm-omni's patch_wan_rms_norm() rebinds every loaded
+#    module's global of that name to RMSNormVAE.
 # 2. WanUpsample: replaced nn.Upsample(nearest-exact) with repeat_interleave.
 #    Repeat_interleave maps to bulk tensor copies on the tensor engine. Also
 #    eliminates the float32 cast that doubled memory traffic through the upsample.
@@ -35,14 +37,11 @@
 # 7. Set feat_idx default value to None and explicitly pass [0] in NeuronWanDecoder3d.
 
 
-import math
+import time
 from collections.abc import Iterable
-from dataclasses import dataclass
 
 import nki
-import nki.language as nl
 import torch
-import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.configuration_utils import register_to_config
@@ -61,50 +60,56 @@ from diffusers.models.autoencoders.vae import (
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from diffusers.utils import logging
 from diffusers.utils.accelerate_utils import apply_forward_hook
-from nkilib.core.attention.attention_cte import attention_cte
 from nkilib.experimental.conv.conv3d import conv3d
 from nkilib.experimental.conv.conv3d_temporal_unroll import (
     conv3d_temporal_unroll,
     should_use_temporal_unroll,
 )
-from vllm_neuron.envs import get_compile_backend_name
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     DistributedOperator,
     DistributedVaeMixin,
     GridSpec,
     TileTask,
 )
-from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
-    DistributedVaeExecutor,
-)
 
-from vllm_omni_neuron.lite_compat import (
-    is_lite_runtime,
-    nki_op,
-    register_process_group_replica_groups,
-    wrap_nki_kernel,
+from vllm_omni_neuron.diffusion.device import await_device_tensor, to_device_dtype
+from vllm_omni_neuron.diffusion.distributed.autoencoders.vae_executor import (
+    DecoderTileLayout,
+    NeuronDistributedVaeExecutor,
+    decoder_tile_geometry,
+    vae_nki_attn,
 )
+from vllm_omni_neuron.diffusion.distributed.autoencoders.wan_streaming import (
+    WanStreamingDecodeState,
+    WanStreamingEncodeState,
+)
+from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
+from vllm_omni_neuron.lite_compat import wrap_nki_kernel
+
+
+def _lnc() -> int:
+    """The configured logical NeuronCore size (2 when unset)."""
+    from vllm_omni_neuron import envs as _envs
+
+    return int(_envs.NEURON_LOGICAL_NC_CONFIG or 2)
+
+
+def _use_vae_nki_attention() -> bool:
+    """Mid-block attention on device: the NKI kernel (attention_cte) or the compiler path.
+
+    LNC 2 uses the kernel; LNC 1 takes the compiler path by design (the kernel is validated
+    at LNC 2 only). The decision is recorded once through ``record_kernel_choice``.
+    """
+    if _lnc() != 2:
+        return record_kernel_choice(
+            "vae_attention", False, "LNC 1 not validated for attention_cte", by_design=True
+        )
+    return record_kernel_choice("vae_attention", True, "LNC 2")
+
 
 _VAE_ATTN_D_TILE_SIZE = 128
 _VAE_ATTN_PAD_HEAD_DIM = 512
 _VAE_ATTN_FLASH_THRESHOLD = 10 * 1024
-
-
-@dataclass(frozen=True)
-class _DecoderTileLayout:
-    sample_height: int
-    sample_width: int
-    tile_latent_height: int
-    tile_latent_width: int
-    tile_latent_stride_height: int
-    tile_latent_stride_width: int
-    tile_sample_stride_height: int
-    tile_sample_stride_width: int
-    output_scale: int
-    blend_height: int
-    blend_width: int
-    row_geometry: tuple[tuple[int, int, int, int], ...]
-    column_geometry: tuple[tuple[int, int, int, int], ...]
 
 
 def _should_pad_vae_attn_head_dim(seq_len: int, head_dim: int) -> bool:
@@ -114,34 +119,6 @@ def _should_pad_vae_attn_head_dim(seq_len: int, head_dim: int) -> bool:
     num_d_tiles = (head_dim + _VAE_ATTN_D_TILE_SIZE - 1) // _VAE_ATTN_D_TILE_SIZE
     flash_threshold = _VAE_ATTN_FLASH_THRESHOLD // num_d_tiles
     return seq_len > flash_threshold
-
-
-@nki.jit
-def _vae_attention_kernel(q, k, v):
-    return attention_cte(
-        q=q,
-        k=k,
-        v=v,
-        scale=1.0,  # or pass scale=C**-0.5, see below
-        causal_mask=False,
-        tp_q=True,
-        tp_k=True,
-        tp_out=False,
-        cache_softmax=False,
-        softmax_dtype=nl.float32,
-        mm_out_dtype=nl.float32,
-    )
-
-
-def _vae_nki_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """Run the VAE attention kernel through ``wrap_nki``, the traceable NKI HOP.
-
-    Registering the kernel as a custom op via ``lite_compat.nki_op`` instead installs
-    the raw ``@nki.jit`` kernel as its own fake impl, so Dynamo executes it during
-    fake-tensor tracing and imports ``torch_neuronx``, which the Lite image lacks.
-    ``wrap_nki`` shape-infers in its meta impl, and is what the transformer uses.
-    """
-    return wrap_nki_kernel(_vae_attention_kernel, supported_lnc=(2,))(q, k, v)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +171,7 @@ _VAE_NKI_ENCODER_DOWNSAMPLE_MIN_CHANNELS = 384
 #   1. the shape thresholds here (kernel picks its own tiling);
 #   2. the (kernel_size, stride, padding) preconditions in the
 #      _can_use_nki_conv_kernel predicates -- these are trace-time constants, so
-#      each config needs its own @nki.jit wrapper and nki_op name;
+#      each config needs its own @nki.jit wrapper;
 #   3. the conv3d vs conv3d_temporal_unroll choice in _maybe_nki_forward;
 #   4. NkiConv2d's D=1 lifting, if a native 2D entry point existed.
 
@@ -238,23 +215,38 @@ def _vae_conv3d_stride2_kernel(x, filters, bias):
     )
 
 
-@nki_op("wan_vae::conv3d_3x3x3")
+# Wrapped once, at import, like vllm-neuron's module-level launchers (e.g. wrapped_mlp in
+# vllm_neuron/functional/mlp.py). Calling wrap_nki inside compiled code makes Dynamo guard
+# on the @nki.jit object's __wrapped__, which a precompile warm start restores as _Missing.
+# Lite fixes that in aws-neuron/private-torch-neuronx#2267 (_install_guarded_function_reducer),
+# which the images we run on do not carry yet. LNC=2 launch.
+# TODO: Lite 3407 carries #2267 (vllm-neuron-dependencies image 6538946009, py314, vllm 0.31).
+# Once the code is updated to run on that newest release image, inline
+# wrap_nki(kernel)[2](...) calls restore too; revisit whether to keep these launchers.
+# The nkilib conv3d kernels shard over 1 or 2 programs, so the launchers accept LNC 1 too (an
+# LNC 1 process, e.g. the LingBot DiT, imports this module); the gates keep LNC 1 off the kernels
+# until it is validated there.
+_vae_conv3d_launch = wrap_nki_kernel(_vae_conv3d_kernel, supported_lnc=(1, 2))
+_vae_conv3d_temporal_unroll_launch = wrap_nki_kernel(
+    _vae_conv3d_temporal_unroll_kernel, supported_lnc=(1, 2)
+)
+_vae_conv3d_stride2_launch = wrap_nki_kernel(_vae_conv3d_stride2_kernel, supported_lnc=(1, 2))
+
+
 def _vae_nki_conv3d(x: torch.Tensor, filters: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-    return wrap_nki_kernel(_vae_conv3d_kernel, supported_lnc=(2,))(x, filters, bias)
+    return _vae_conv3d_launch(x, filters, bias)
 
 
-@nki_op("wan_vae::conv3d_3x3x3_temporal_unroll")
 def _vae_nki_conv3d_temporal_unroll(
     x: torch.Tensor, filters: torch.Tensor, bias: torch.Tensor
 ) -> torch.Tensor:
-    return wrap_nki_kernel(_vae_conv3d_temporal_unroll_kernel, supported_lnc=(2,))(x, filters, bias)
+    return _vae_conv3d_temporal_unroll_launch(x, filters, bias)
 
 
-@nki_op("wan_vae::conv3d_3x3_stride2")
 def _vae_nki_conv3d_stride2(
     x: torch.Tensor, filters: torch.Tensor, bias: torch.Tensor
 ) -> torch.Tensor:
-    return wrap_nki_kernel(_vae_conv3d_stride2_kernel, supported_lnc=(2,))(x, filters, bias)
+    return _vae_conv3d_stride2_launch(x, filters, bias)
 
 
 # ---------------------------------------------------------------------------
@@ -309,33 +301,59 @@ class NkiConv2d(nn.Conv2d):
 
     def _can_use_nki_conv_kernel(self, target_device=None) -> bool:
         """Static (weight-only) dispatch test, checked at pack time."""
-        from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import can_run_kernel
+        from vllm_omni_neuron import envs
+        from vllm_omni_neuron.diffusion.device import can_run_kernel
 
         # Framework guard first (PR #148's pattern): honours the fleet-wide NKI
         # kill switch and CPU mode.
+        # Only a can_run_kernel refusal can raise. The other refusals are the measured
+        # dispatch policy, so they are recorded as by design.
         device = self.weight if target_device is None else str(target_device)
         if not can_run_kernel(device):
-            return False
+            return record_kernel_choice("vae_conv2d", False, device_reason(device))
+        if (envs.NEURON_LOGICAL_NC_CONFIG or 2) != 2:
+            return record_kernel_choice(
+                "vae_conv2d", False, "LNC 1 not validated for the VAE conv kernels", by_design=True
+            )
         if tuple(self.dilation) != (1, 1) or self.groups != 1 or self.bias is None:
-            return False
+            return record_kernel_choice(
+                "vae_conv2d", False, "dilation, groups or bias not supported", by_design=True
+            )
         if tuple(self.kernel_size) != (3, 3):
-            return False
+            return record_kernel_choice(
+                "vae_conv2d", False, "kernel size is not 3x3", by_design=True
+            )
         conv_config = (tuple(self.stride), tuple(self.padding))
         if conv_config not in {
             ((1, 1), (1, 1)),
             ((2, 2), (0, 0)),
         }:
-            return False
+            return record_kernel_choice(
+                "vae_conv2d", False, "stride and padding not supported", by_design=True
+            )
         if conv_config == ((2, 2), (0, 0)):
             if not self.pad_right_bottom:
-                return False
-            return (
-                self.in_channels >= _VAE_NKI_ENCODER_DOWNSAMPLE_MIN_CHANNELS
-                and self.out_channels >= _VAE_NKI_ENCODER_DOWNSAMPLE_MIN_CHANNELS
-            )
+                return record_kernel_choice(
+                    "vae_conv2d", False, "stride-2 conv without pad_right_bottom", by_design=True
+                )
+            if (
+                self.in_channels < _VAE_NKI_ENCODER_DOWNSAMPLE_MIN_CHANNELS
+                or self.out_channels < _VAE_NKI_ENCODER_DOWNSAMPLE_MIN_CHANNELS
+            ):
+                return record_kernel_choice(
+                    "vae_conv2d",
+                    False,
+                    "downsample channels below the measured limit",
+                    by_design=True,
+                )
+            return record_kernel_choice("vae_conv2d", True, "eligible (stride 2)")
         # PE-starvation floor shared with the 3D path: C_out sits on the PSUM
         # partition dim, so small-C_out convs lose badly.
-        return self.out_channels > 32 and self.in_channels >= _VAE_NKI_CONV_MIN_CHANNELS
+        if self.out_channels <= 32 or self.in_channels < _VAE_NKI_CONV_MIN_CHANNELS:
+            return record_kernel_choice(
+                "vae_conv2d", False, "channels below the measured limit", by_design=True
+            )
+        return record_kernel_choice("vae_conv2d", True, "eligible (stride 1)")
 
     def install_nki_dispatch(self, target_device=None) -> bool:
         """Pack own weight into NKI layout ``[1, K_h, K_w, C_in, C_out]``, D=1 lifted.
@@ -349,7 +367,23 @@ class NkiConv2d(nn.Conv2d):
         self._nki_packed_filters = _pack_nki_filters(self.weight, (2, 3, 1, 0)).unsqueeze(0)
         return True
 
+    # Set by wan_spatial_shard.install_spatial_shard for spatially-sharded decode.
+    _spatial_shard = None
+
     def forward(self, x):
+        if self._spatial_shard is not None:
+            if self.pad_right_bottom:
+                # Exact sharded stride-2 downsample (encoder): on an even block, output
+                # column j reads local inputs 2j..2j+2, so only a right/bottom halo of one
+                # pixel is needed -- zeros on the frame border, which is Wan's ZeroPad2d.
+                x = self._spatial_shard.halo_after(x, 1)
+                return F.conv2d(
+                    x, self.weight, self.bias, self.stride, 0, self.dilation, self.groups
+                )
+            # Exact sharded conv: neighbours' halo replaces the zero padding. The compiler's
+            # convolution: an NKI kernel measured slower at the per-rank block sizes.
+            x = self._spatial_shard.halo(x, self.padding[0])
+            return F.conv2d(x, self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
         use_nki = self._nki_packed_filters is not None
         if not use_nki:
             if self.pad_right_bottom:
@@ -368,573 +402,6 @@ class NkiConv2d(nn.Conv2d):
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
 CACHE_T = 2
-
-
-class _NeuronDistributedVaeExecutor(DistributedVaeExecutor):
-    """Route control metadata over CPU/Gloo and payload collectives over the device."""
-
-    MAX_DEVICE_GATHER_BYTES = 512 * 1024 * 1024
-
-    @staticmethod
-    def _await_device_tensor(tensor):
-        """Wait for a device tensor without copying its payload to the host."""
-        source = tensor.view(-1)[:1]
-        torch.empty_like(source).copy_(source)
-
-    def _compile_device_graph(self, name, key, fn):
-        """Compile and cache a fixed-shape VAE payload graph."""
-        graphs = getattr(self, "_device_graphs", None)
-        if graphs is None:
-            graphs = {}
-            self._device_graphs = graphs
-        graph = graphs.get((name, key))
-        if graph is None:
-            graph = torch.compile(
-                fn,
-                backend=get_compile_backend_name(),
-                fullgraph=True,
-                dynamic=False,
-                options={"model_name": f"wan_vae_{name}"},
-            )
-            graphs[(name, key)] = graph
-        return graph
-
-    def concat_tile_frames(self, frames):
-        """Concatenate temporal tile outputs on the Neuron device."""
-
-        def concat(*frame_outputs):
-            return torch.cat(frame_outputs, dim=2)
-
-        graph = self._compile_device_graph("tile_concat", len(frames), concat)
-        result = graph(*frames)
-        self._await_device_tensor(result)
-        return result
-
-    def _build_coord_index(self, meta_gather, grid_spec, tid_coord_map):
-        """Map each grid coordinate to the ``(rank, slot)`` holding its tile."""
-        coord_index = {}
-        for rank in range(self.world_size):
-            meta_src = meta_gather[rank]
-            for idx in range(meta_src.shape[0]):
-                tid = int(meta_src[idx, 0])
-                if tid < 0:
-                    continue
-                coord_index[tid_coord_map[tid]] = (rank, idx)
-        return coord_index
-
-    def _compiled_blend_graph(
-        self,
-        slot_shapes,
-        grid_height,
-        grid_width,
-        heights,
-        widths,
-        crop_tops,
-        crop_lefts,
-        full_height,
-        full_width,
-        stride_height,
-        stride_width,
-        blend_height,
-        blend_width,
-        clamp,
-    ):
-        """Compile (cached) the tile blend for one plane chunk. Slots arrive
-        pre-sliced to ``[chunk_planes, H, W]``; keyed on shapes + geometry."""
-
-        def blend_vertical(above, tile):
-            weights = (
-                torch.arange(blend_height, device=tile.device, dtype=tile.dtype) / blend_height
-            ).reshape(blend_height, 1)
-            blended = (
-                above[..., -blend_height:, :] * (1.0 - weights)
-                + tile[..., :blend_height, :] * weights
-            )
-            return torch.cat((blended, tile[..., blend_height:, :]), dim=-2)
-
-        def blend_horizontal(left, tile):
-            weights = (
-                torch.arange(blend_width, device=tile.device, dtype=tile.dtype) / blend_width
-            ).reshape(1, blend_width)
-            blended = left[..., -blend_width:] * (1.0 - weights) + tile[..., :blend_width] * weights
-            return torch.cat((blended, tile[..., blend_width:]), dim=-1)
-
-        def merge(*slots):
-            blended_tiles = []
-            rows = []
-            for row in range(grid_height):
-                row_tiles = []
-                for column in range(grid_width):
-                    index = row * grid_width + column
-                    crop_top = crop_tops[row]
-                    crop_left = crop_lefts[column]
-                    tile = slots[index][
-                        ...,
-                        crop_top : crop_top + heights[row],
-                        crop_left : crop_left + widths[column],
-                    ]
-                    if row > 0:
-                        tile = blend_vertical(blended_tiles[index - grid_width], tile)
-                        if column > 0:
-                            tile = tile.clone(memory_format=torch.contiguous_format)
-                    if column > 0:
-                        tile = blend_horizontal(blended_tiles[index - 1], tile)
-                    blended_tiles.append(tile)
-                    output_height = heights[row] if row == grid_height - 1 else stride_height
-                    output_width = widths[column] if column == grid_width - 1 else stride_width
-                    row_tiles.append(tile[..., :output_height, :output_width])
-                rows.append(torch.cat(row_tiles, dim=-1))
-            merged = torch.cat(rows, dim=-2)[..., :full_height, :full_width]
-            return torch.clamp(merged, min=-1.0, max=1.0) if clamp else merged
-
-        key = (
-            slot_shapes,
-            (grid_height, grid_width),
-            heights,
-            widths,
-            crop_tops,
-            crop_lefts,
-            (
-                full_height,
-                full_width,
-                stride_height,
-                stride_width,
-                blend_height,
-                blend_width,
-                clamp,
-            ),
-        )
-        # Name stays "merge" so its compilation remains observable to tests.
-        return self._compile_device_graph("merge", key, merge)
-
-    def _gather_chunk(self, compiled_gather, chunk, chunk_index):
-        """Run one device all-gather with its post-gather barrier; returns the
-        gathered ``[world, *chunk.shape]`` tensor on rank 0, ``None`` elsewhere."""
-        gathered = compiled_gather(chunk)
-        post_gather_error = None
-        result = None
-        try:
-            self._await_device_tensor(gathered)
-            if self.rank == 0:
-                result = gathered
-        except Exception as error:
-            post_gather_error = error
-        finally:
-            if self.rank != 0:
-                del gathered
-        self._raise_if_device_gather_failed(post_gather_error, f"post-gather chunk {chunk_index}")
-        return result
-
-    def _stream_gather_planes(self, local_planes, chunk_planes, planes):
-        """Yield the plane-chunk gathers, hoisting the Lite setup/precompile
-        barriers out of the per-chunk loop (only post-gather stays per chunk)."""
-        starts = list(range(0, planes, chunk_planes))
-
-        if local_planes.device.type == "cpu" or not is_lite_runtime():
-            for start in starts:
-                size = min(chunk_planes, planes - start)
-                yield self.gather_tensors(local_planes.narrow(1, start, size).contiguous())
-            return
-
-        setup_error = None
-        try:
-            compiled_gather = self._get_compiled_device_gather()
-        except Exception as error:
-            setup_error = error
-        self._raise_if_device_gather_failed(setup_error, "setup")
-
-        # Every chunk is chunk_planes wide except a possible shorter tail, so only
-        # the full shape and (when it differs) the tail shape need precompiling.
-        sizes = [min(chunk_planes, planes)]
-        tail = planes - starts[-1]
-        if tail != sizes[0]:
-            sizes.append(tail)
-        preflight = []
-        for size in sizes:
-            source = local_planes.narrow(1, 0, size).contiguous().reshape(-1)
-            preflight.append((0, source.numel(), source))
-        self._precompile_lite_device_gather(compiled_gather, preflight, local_planes)
-        del preflight
-
-        for chunk_index, start in enumerate(starts):
-            size = min(chunk_planes, planes - start)
-            local_chunk = local_planes.narrow(1, start, size).contiguous()
-            gathered = self._gather_chunk(compiled_gather, local_chunk.reshape(-1), chunk_index)
-            if gathered is None:
-                yield None
-                continue
-            chunk_views = list(gathered.reshape(self.world_size, *local_chunk.shape).unbind(0))
-            del gathered  # drop the alias; chunk_views still pins the storage
-            yield chunk_views
-            del chunk_views  # on resume, free the buffer before the next gather
-
-    def gather_and_blend_tiles(
-        self,
-        local_tile_tensor,
-        meta_gather,
-        grid_spec,
-        tid_coord_map,
-        *,
-        full_height,
-        full_width,
-        stride_height,
-        stride_width,
-        blend_height,
-        blend_width,
-        clamp,
-        crop_tops=None,
-        crop_lefts=None,
-    ):
-        """All-gather and blend the padded tiles, streamed over plane chunks.
-
-        Instead of gathering the whole ``[world, slots, C, T, H, W]`` payload to
-        rank 0 (~972 MiB at 720p, which OOMed the rank) then merging, this gathers
-        only one channel*frame ("planes") slice at a time, blends it on rank 0, and
-        frees it before the next. Peak is one plane chunk plus the full output.
-        Every rank drives the per-chunk gather (collective); only rank 0 blends and
-        returns a tensor, others return ``None``.
-        """
-        slots = local_tile_tensor.shape[0]
-        slot_shape = tuple(local_tile_tensor.shape[1:])
-        slot_height, slot_width = slot_shape[-2], slot_shape[-1]
-        frame_shape = slot_shape[:-2]
-        planes = math.prod(frame_shape)
-        local_planes = local_tile_tensor.reshape(slots, planes, slot_height, slot_width)
-
-        # Take the largest plane chunk whose gathered form
-        # ([world, slots, chunk_planes, H, W]) still fits the collective budget, so
-        # each per-chunk gather is single-shot (no internal element-chunk join) and
-        # the chunk count matches what the old full-payload gather already used --
-        # no extra collectives. Smaller payloads gather whole in one chunk as before.
-        plane_bytes = (
-            self.world_size * slots * slot_height * slot_width * local_tile_tensor.element_size()
-        )
-        budget_planes = (
-            max(1, self.MAX_DEVICE_GATHER_BYTES // plane_bytes) if plane_bytes else planes
-        )
-        chunk_planes = max(1, min(planes, budget_planes))
-
-        grid_height, grid_width = grid_spec.grid_shape
-        coord_index = (
-            self._build_coord_index(meta_gather, grid_spec, tid_coord_map)
-            if self.rank == 0
-            else None
-        )
-        heights = tuple(
-            min(slot_height, full_height - row * stride_height) for row in range(grid_height)
-        )
-        widths = tuple(
-            min(slot_width, full_width - column * stride_width) for column in range(grid_width)
-        )
-        crop_tops = tuple(0 for _ in range(grid_height)) if crop_tops is None else tuple(crop_tops)
-        crop_lefts = (
-            tuple(0 for _ in range(grid_width)) if crop_lefts is None else tuple(crop_lefts)
-        )
-        if len(crop_tops) != grid_height or len(crop_lefts) != grid_width:
-            raise ValueError("Tile crop offsets must match the tile grid")
-
-        merged_chunks = []
-        for gathered in self._stream_gather_planes(local_planes, chunk_planes, planes):
-            if self.rank != 0:
-                continue
-            ordered = [
-                gathered[coord_index[(row, column)][0]][coord_index[(row, column)][1]]
-                for row in range(grid_height)
-                for column in range(grid_width)
-            ]
-            blend = self._compiled_blend_graph(
-                tuple(tuple(tile.shape) for tile in ordered),
-                grid_height,
-                grid_width,
-                heights,
-                widths,
-                crop_tops,
-                crop_lefts,
-                full_height,
-                full_width,
-                stride_height,
-                stride_width,
-                blend_height,
-                blend_width,
-                clamp,
-            )
-            merged = blend(*ordered)
-            self._await_device_tensor(merged)
-            merged_chunks.append(merged)
-            del gathered, ordered  # free the gathered slice before the next chunk
-
-        if self.rank != 0:
-            return None
-        if len(merged_chunks) == 1:
-            result = merged_chunks[0]
-        else:
-
-            def join(*parts):
-                return torch.cat(parts, dim=0)
-
-            shapes = tuple(tuple(part.shape) for part in merged_chunks)
-            result = self._compile_device_graph("merge_join", shapes, join)(*merged_chunks)
-            self._await_device_tensor(result)
-        return result.reshape(*frame_shape, full_height, full_width)
-
-    def execute(self, z, operator, broadcast_result=True):
-        """Tiled VAE decode/encode with a streamed gather+blend.
-
-        Mirrors ``DistributedVaeExecutor.execute`` but only gathers the small tile
-        metadata up front; ``operator.merge`` receives this rank's local padded
-        tiles plus that metadata and streams the payload gather itself (see
-        :meth:`gather_and_blend_tiles`), avoiding the full-payload gather buffer
-        that OOMed a rank at 720p. Keep in lockstep with the base method.
-        """
-        pp_size = min(self.parallel_size, self.world_size)
-
-        tiletask_list, grid_spec = operator.split(z)
-        tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
-
-        assigned = self._balance_tasks(tiletask_list, pp_size)
-        local_tasks = assigned[self.rank] if pp_size <= self.world_size else []
-        local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
-
-        global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
-        output_dtype = grid_spec.output_dtype if grid_spec.output_dtype is not None else z.dtype
-        local_tile_tensor, local_meta_tensor = self._pack_local_tiles(
-            local_results, global_padding_shape, grid_spec, z.device, output_dtype
-        )
-
-        meta_gather = self.gather_tensors(local_meta_tensor)
-
-        result = operator.merge(local_tile_tensor, meta_gather, grid_spec, tid_coord_map)
-        if self.rank != 0:
-            result = torch.empty(0, device=z.device)  # Dummy return for non-zero ranks.
-
-        if broadcast_result:
-            result = self._sync_final_result(result, z.ndim, z.device, output_dtype)
-        return result
-
-    def _get_compiled_device_gather(self):
-        compiled_gather = getattr(self, "_compiled_device_gather", None)
-        if compiled_gather is None:
-            group = self.group
-            world_size = self.world_size
-
-            if is_lite_runtime():
-                group_name = getattr(group, "group_name", None)
-                if group_name is None:
-                    raise RuntimeError("VAE process group has no group_name for Lite compilation")
-                group_ranks = torch.distributed.get_process_group_ranks(group)
-                global_world_size = torch.distributed.get_world_size()
-                if group_ranks != list(range(world_size)) or global_world_size % world_size != 0:
-                    raise RuntimeError(
-                        "VAE process group must be a contiguous rank-0 group whose size "
-                        "evenly divides the global world for Lite compilation"
-                    )
-                register_process_group_replica_groups(
-                    group_name,
-                    [
-                        list(range(start, start + world_size))
-                        for start in range(0, global_world_size, world_size)
-                    ],
-                )
-
-            def device_gather(tensor):
-                gathered = funcol.all_gather_tensor(tensor, gather_dim=0, group=group)
-                return gathered.reshape(world_size, *tensor.shape)
-
-            compiled_gather = torch.compile(
-                device_gather,
-                backend=get_compile_backend_name(),
-                fullgraph=True,
-                dynamic=False,
-                options={"model_name": "wan_vae_gather"},
-            )
-            self._compiled_device_gather = compiled_gather
-        return compiled_gather
-
-    @staticmethod
-    def _get_lite_gather_precompile_contexts():
-        try:
-            from libtorch_neuronx_lite.compile.lite_compile_only import (
-                lite_compile_only,
-            )
-            from libtorch_neuronx_lite.compile.native_backend import (
-                native_precompile,
-            )
-        except ImportError as error:
-            raise RuntimeError(
-                "Lite VAE gather precompile requires native_precompile() and "
-                "lite_compile_only() from the pinned libtorch-neuronx-lite build"
-            ) from error
-
-        if not callable(native_precompile) or not callable(lite_compile_only):
-            raise RuntimeError(
-                "Lite VAE gather precompile requires callable native_precompile() and "
-                "lite_compile_only() contexts from the pinned libtorch-neuronx-lite build"
-            )
-        return native_precompile, lite_compile_only
-
-    def _raise_if_device_gather_failed(self, local_error, phase):
-        failure = torch.tensor(
-            [int(local_error is not None)],
-            device="cpu",
-            dtype=torch.int32,
-        )
-        torch.distributed.all_reduce(
-            failure,
-            op=torch.distributed.ReduceOp.MAX,
-            group=self.group,
-        )
-        if not failure.item():
-            return
-
-        message = f"Lite VAE device gather failed during {phase}"
-        if local_error is not None:
-            raise RuntimeError(message) from local_error
-        raise RuntimeError(message)
-
-    def _precompile_lite_device_gather(self, compiled_gather, chunks, tensor):
-        precompiled_signatures = getattr(self, "_lite_gather_preflight_signatures", None)
-        signature_chunks = {}
-        for _, _, chunk in chunks:
-            signature = (
-                id(compiled_gather),
-                tuple(chunk.shape),
-                tensor.dtype,
-                str(tensor.device),
-                self.world_size,
-                getattr(self.group, "group_name", None),
-            )
-            signature_chunks.setdefault(signature, chunk)
-
-        needs_precompile = torch.tensor(
-            [
-                int(
-                    precompiled_signatures is None
-                    or any(
-                        signature not in precompiled_signatures for signature in signature_chunks
-                    )
-                )
-            ],
-            device="cpu",
-            dtype=torch.int32,
-        )
-        torch.distributed.all_reduce(
-            needs_precompile,
-            op=torch.distributed.ReduceOp.MAX,
-            group=self.group,
-        )
-        if not needs_precompile.item():
-            return
-
-        precompile_error = None
-        try:
-            native_precompile, lite_compile_only = self._get_lite_gather_precompile_contexts()
-            with torch.no_grad(), lite_compile_only(), native_precompile():
-                for chunk in signature_chunks.values():
-                    placeholder = compiled_gather(chunk)
-                    del placeholder
-        except Exception as error:
-            precompile_error = error
-        self._raise_if_device_gather_failed(
-            precompile_error,
-            "compiled gather precompile",
-        )
-
-        if precompiled_signatures is None:
-            precompiled_signatures = set()
-            self._lite_gather_preflight_signatures = precompiled_signatures
-        precompiled_signatures.update(signature_chunks)
-
-    def _compute_global_padding_shape(self, local_results, output_ndim: int, device):
-        global_padding_shape = super()._compute_global_padding_shape(
-            local_results,
-            output_ndim,
-            device="cpu",
-        )
-        global_padding_shape[0] = max(global_padding_shape[0], 1)
-        return global_padding_shape
-
-    def _sync_final_result(self, rank0_result, output_ndim, output_device, output_dtype):
-        """Broadcast rank 0's result to every VAE rank through the host.
-
-        Both the shape and the payload go over Gloo on CPU. An *eager* collective
-        on a device tensor raises ``No backend type associated with device type
-        neuron``: this process group carries a CPU backend only, and the device
-        collectives on this class all run inside a compiled graph instead (see
-        :meth:`_get_compiled_device_gather`). Only the I2V encode path broadcasts
-        — decode passes ``broadcast_result=False`` — so the payload is one
-        conditioning latent and the host round-trip is cheap.
-
-        The bytes move as ``uint8``: Gloo's dtype coverage does not include every
-        float type the VAE emits, and a byte view is exact for all of them.
-        """
-        if self.rank == 0:
-            shape_tensor = torch.tensor(tuple(rank0_result.shape), device="cpu", dtype=torch.int64)
-        else:
-            shape_tensor = torch.empty((output_ndim,), device="cpu", dtype=torch.int64)
-        torch.distributed.broadcast(shape_tensor, src=0, group=self.group)
-
-        shape = tuple(shape_tensor.tolist())
-        if self.rank == 0:
-            self._await_device_tensor(rank0_result)
-            flat_bytes = rank0_result.to("cpu").contiguous().reshape(-1).view(torch.uint8)
-        else:
-            itemsize = torch.empty(0, dtype=output_dtype).element_size()
-            flat_bytes = torch.empty(math.prod(shape) * itemsize, device="cpu", dtype=torch.uint8)
-        torch.distributed.broadcast(flat_bytes, src=0, group=self.group)
-
-        if self.rank == 0:
-            return rank0_result
-        sync_result = flat_bytes.view(output_dtype).reshape(shape).to(output_device)
-        self._await_device_tensor(sync_result)
-        return sync_result
-
-    def _pack_local_tiles(self, local_results, global_padding_shape, grid_spec, device, dtype):
-        """Pad this rank's tiles to the slot shape and stack them, on device.
-
-        Upstream writes each tile into a preallocated tensor by strided
-        assignment, which the device kernels cannot do, so the pad-and-stack runs
-        as a compiled graph instead. The metadata tensor stays on CPU: rank 0
-        reads tile ids out of it as host ints.
-        """
-        slots = global_padding_shape[0]
-        meta_tensor = torch.full(
-            (slots, len(grid_spec.split_dims) + 1),
-            -1,
-            device="cpu",
-            dtype=torch.int64,
-        )
-        for idx, (tid, t_tensor) in enumerate(local_results):
-            meta_tensor[idx, 0] = tid
-            for i, dim in enumerate(grid_spec.split_dims):
-                meta_tensor[idx, i + 1] = t_tensor.shape[dim]
-
-        if not local_results:
-            return torch.zeros(global_padding_shape, device=device, dtype=dtype), meta_tensor
-
-        slot_shape = tuple(global_padding_shape[1:])
-        tiles = [tile for _, tile in local_results]
-        key = (slot_shape, tuple(tuple(tile.shape) for tile in tiles), slots)
-
-        def pack(*tile_tensors):
-            padded = []
-            for tile in tile_tensors:
-                pad = []
-                for axis in range(len(slot_shape) - 1, -1, -1):
-                    pad.extend((0, slot_shape[axis] - tile.shape[axis]))
-                padded.append(F.pad(tile, pad) if any(pad) else tile)
-            stacked = torch.stack(padded, dim=0)
-            if stacked.shape[0] < slots:
-                empty = torch.zeros(
-                    (slots - stacked.shape[0], *slot_shape),
-                    dtype=stacked.dtype,
-                    device=stacked.device,
-                )
-                stacked = torch.cat((stacked, empty), dim=0)
-            return stacked
-
-        payload = self._compile_device_graph("pack", key, pack)(*tiles)
-        self._await_device_tensor(payload)
-        return payload, meta_tensor
 
 
 def _tail_cache(x):
@@ -999,34 +466,49 @@ class WanCausalConv3d(nn.Conv3d):
         The dynamic half -- the post-cache-prepend padding and D_out, which
         depend on the input -- is checked in forward().
         """
-        from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import can_run_kernel
+        from vllm_omni_neuron import envs
+        from vllm_omni_neuron.diffusion.device import can_run_kernel
 
         # Framework guard first, per PR #148's pattern: honours the fleet-wide
         # VLLM_NEURON_DISABLE_NKI_KERNELS kill switch and VLLM_NEURON_CPU_MODE.
+        # Only a can_run_kernel refusal can raise. The other refusals are the measured
+        # dispatch policy, so they are recorded as by design.
         device = self.weight if target_device is None else str(target_device)
         if not can_run_kernel(device):
-            return False
+            return record_kernel_choice("vae_conv3d", False, device_reason(device))
+        if (envs.NEURON_LOGICAL_NC_CONFIG or 2) != 2:
+            return record_kernel_choice(
+                "vae_conv3d", False, "LNC 1 not validated for the VAE conv kernels", by_design=True
+            )
         if tuple(self.kernel_size) != (3, 3, 3):
-            return False
+            return record_kernel_choice(
+                "vae_conv3d", False, "kernel size is not 3x3x3", by_design=True
+            )
         if tuple(self.stride) != (1, 1, 1):
-            return False
+            return record_kernel_choice("vae_conv3d", False, "stride is not 1", by_design=True)
         if tuple(self.dilation) != (1, 1, 1):
-            return False
+            return record_kernel_choice("vae_conv3d", False, "dilation is not 1", by_design=True)
         if self.groups != 1:
-            return False
+            return record_kernel_choice("vae_conv3d", False, "grouped conv", by_design=True)
         if self.bias is None:
-            return False
+            return record_kernel_choice("vae_conv3d", False, "no bias", by_design=True)
         # Spatial padding must be exactly 1 so the effective kernel padding is
         # the single static config the traced kernels were built for.
         if self._padding[0] != 1 or self._padding[2] != 1:
-            return False
+            return record_kernel_choice(
+                "vae_conv3d", False, "spatial padding is not 1", by_design=True
+            )
         # Either a fat conv (generic conv3d wins) or a narrow output conv that
         # the temporal-unroll variant can rescue. Everything between is where
         # the generic kernel measured *slower* than the compiler.
         min_ch = _VAE_NKI_CONV_MIN_CHANNELS
-        wide = self.in_channels >= min_ch and self.out_channels >= min_ch
-        narrow = self.out_channels <= 32
-        return wide or narrow
+        if self.in_channels >= min_ch and self.out_channels >= min_ch:
+            return record_kernel_choice("vae_conv3d", True, "eligible (wide)")
+        if self.out_channels <= 32:
+            return record_kernel_choice("vae_conv3d", True, "eligible (narrow output)")
+        return record_kernel_choice(
+            "vae_conv3d", False, "channels between the measured limits", by_design=True
+        )
 
     def install_nki_dispatch(self, target_device=None) -> bool:
         """Pack own weight into NKI layout ``[K_d, K_h, K_w, C_in, C_out]``.
@@ -1041,11 +523,28 @@ class WanCausalConv3d(nn.Conv3d):
         self._nki_packed_filters = _pack_nki_filters(self.weight, (2, 3, 4, 1, 0))
         return True
 
+    # Set by wan_spatial_shard.install_spatial_shard for spatially-sharded decode / encode.
+    _spatial_shard = None
+    # Set by the sharded encoder on conv_in: the input block already carries its spatial
+    # halo (attached on the host), so only time is padded.
+    _input_haloed = False
+
     def forward(self, x, cache_x=None):
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
             x = torch.cat([cache_x, x], dim=2)
             padding[4] -= cache_x.shape[2]
+
+        if self._input_haloed:
+            x = F.pad(x, (0, 0, 0, 0, padding[4], padding[5]))
+            return F.conv3d(x, self.weight, self.bias, self.stride)
+
+        if self._spatial_shard is not None:
+            # Exact sharded conv: exchange the spatial halo (after the temporal cache
+            # prepend, so cached frames' edges travel too), then pad time only.
+            x = self._spatial_shard.halo(x, self._padding[0])
+            x = F.pad(x, (0, 0, 0, 0, padding[4], padding[5]))
+            return F.conv3d(x, self.weight, self.bias, self.stride)
 
         nki_out = self._maybe_nki_forward(x, padding)
         if nki_out is not None:
@@ -1090,7 +589,7 @@ class WanCausalConv3d(nn.Conv3d):
         return _vae_nki_conv3d(x_in, self._nki_packed_filters, bias)
 
 
-class WanRMS_norm(nn.Module):
+class NeuronWanRMSNorm(nn.Module):
     r"""
     A custom RMS normalization layer.
 
@@ -1307,9 +806,9 @@ class WanResidualBlock(nn.Module):
         self.nonlinearity = get_activation(non_linearity)
 
         # layers
-        self.norm1 = WanRMS_norm(in_dim, images=False)
+        self.norm1 = NeuronWanRMSNorm(in_dim, images=False)
         self.conv1 = WanCausalConv3d(in_dim, out_dim, 3, padding=1)
-        self.norm2 = WanRMS_norm(out_dim, images=False)
+        self.norm2 = NeuronWanRMSNorm(out_dim, images=False)
         self.dropout = nn.Dropout(dropout)
         self.conv2 = WanCausalConv3d(out_dim, out_dim, 3, padding=1)
         self.conv_shortcut = (
@@ -1364,7 +863,7 @@ class WanAttentionBlock(nn.Module):
         super().__init__()
         self.dim = dim
         self.scale = dim**-0.5
-        self.norm = WanRMS_norm(dim)
+        self.norm = NeuronWanRMSNorm(dim)
         # stay nn.Conv2d: measured -0.0255 s marginal in the shipped context,
         # i.e. no benefit. Only ~0.7 GMAC combined -- too little work to amortise
         # a compiler<->NKI graph boundary, even though both sites flank the NKI
@@ -1372,7 +871,17 @@ class WanAttentionBlock(nn.Module):
         self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
         self.proj = nn.Conv2d(dim, dim, 1)
 
+    # Set by wan_spatial_shard.install_spatial_shard for spatially-sharded decode.
+    _spatial_shard = None
+
     def forward(self, x):
+        if self._spatial_shard is not None:
+            # Global over the frame: gather the full frame, attend, keep this block.
+            ctx = self._spatial_shard
+            return ctx.select_block(self._forward_full(ctx.gather_full(x)))
+        return self._forward_full(x)
+
+    def _forward_full(self, x):
         identity = x
 
         B, C, T, H, W = x.size()
@@ -1391,7 +900,12 @@ class WanAttentionBlock(nn.Module):
         qkv = qkv.permute(1, 0, 3, 2).contiguous()
         q, k, v = qkv.unbind(0)
 
-        if x.device.type == "neuron":
+        if x.device.type == "neuron" and not _use_vae_nki_attention():
+            # Compiler attention: explicit fp32 scores/softmax (not F.sdpa, which has a
+            # known NaN bug at non-power-of-2 sequence lengths on this backend).
+            scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * self.scale
+            out = torch.matmul(torch.softmax(scores, dim=-1), v.float()).to(q.dtype)
+        elif x.device.type == "neuron":
             # Keep scale based on the real Wan attention dim C.
             q = (q * self.scale).contiguous()
             k = k.contiguous()
@@ -1413,7 +927,7 @@ class WanAttentionBlock(nn.Module):
                 v = F.pad(v, (0, pad_d)).contiguous()
                 padded_d = True
 
-            out = _vae_nki_attn(q, k, v)
+            out = vae_nki_attn(q, k, v)
 
             if padded_d:
                 out = out[..., :D_orig]
@@ -1602,7 +1116,7 @@ class WanEncoder3d(nn.Module):
         self.mid_block = WanMidBlock(out_dim, dropout, non_linearity, num_layers=1)
 
         # output blocks
-        self.norm_out = WanRMS_norm(out_dim, images=False)
+        self.norm_out = NeuronWanRMSNorm(out_dim, images=False)
         self.conv_out = WanCausalConv3d(out_dim, z_dim, 3, padding=1)
 
         self.gradient_checkpointing = False
@@ -1917,7 +1431,7 @@ class WanDecoder3d(nn.Module):
             self.up_blocks.append(up_block)
 
         # output blocks
-        self.norm_out = WanRMS_norm(out_dim, images=False)
+        self.norm_out = NeuronWanRMSNorm(out_dim, images=False)
         self.conv_out = WanCausalConv3d(out_dim, out_channels, 3, padding=1)
 
         self.gradient_checkpointing = False
@@ -2232,41 +1746,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
 
         return cache
 
-    @staticmethod
-    def _decoder_tile_geometry(
-        dimension: int, tile_size: int, stride: int
-    ) -> tuple[tuple[int, int, int, int], ...]:
-        """Map logical tiles to full-size input windows and output crops.
-
-        Each entry is ``(logical_start, input_start, crop_offset, valid_size)``.
-        Duplicate terminal windows are omitted.
-        """
-        if tile_size <= 0 or stride <= 0:
-            raise ValueError("tile_size and stride must be positive")
-        if stride > tile_size:
-            raise ValueError("stride cannot exceed tile_size without leaving gaps")
-        if dimension <= 0:
-            raise ValueError("dimension must be positive")
-
-        padded_dimension = max(dimension, tile_size)
-        geometry = []
-        seen_input_starts = set()
-        for logical_start in range(0, dimension, stride):
-            input_start = min(logical_start, padded_dimension - tile_size)
-            if input_start in seen_input_starts:
-                continue
-            seen_input_starts.add(input_start)
-            geometry.append(
-                (
-                    logical_start,
-                    input_start,
-                    logical_start - input_start,
-                    min(tile_size, dimension - logical_start),
-                )
-            )
-        return tuple(geometry)
-
-    def _prepare_decoder_tiles(self, z: torch.Tensor) -> _DecoderTileLayout:
+    def _prepare_decoder_tiles(self, z: torch.Tensor) -> DecoderTileLayout:
         height, width = z.shape[-2:]
         patch_size = self.config.patch_size
         if patch_size is None:
@@ -2303,7 +1783,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
         tile_sample_stride_height = tile_latent_stride_height * output_scale
         tile_sample_stride_width = tile_latent_stride_width * output_scale
 
-        return _DecoderTileLayout(
+        return DecoderTileLayout(
             sample_height=height * output_scale,
             sample_width=width * output_scale,
             tile_latent_height=tile_latent_height,
@@ -2315,10 +1795,10 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
             output_scale=output_scale,
             blend_height=tile_sample_height - tile_sample_stride_height,
             blend_width=tile_sample_width - tile_sample_stride_width,
-            row_geometry=self._decoder_tile_geometry(
+            row_geometry=decoder_tile_geometry(
                 height, tile_latent_height, tile_latent_stride_height
             ),
-            column_geometry=self._decoder_tile_geometry(
+            column_geometry=decoder_tile_geometry(
                 width, tile_latent_width, tile_latent_stride_width
             ),
         )
@@ -2459,6 +1939,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
         - feat_map stays on Neuron device throughout the loop
         - Only the output frame is transferred to CPU each iteration
         """
+        self._reject_while_sharded("decoder")
         _, _, num_frame, height, width = z.shape
 
         tile_latent_min_height = self.tile_sample_min_height // self.spatial_compression_ratio
@@ -2473,9 +1954,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
         frame_indices = [torch.tensor([i], device=z.device) for i in range(num_frame)]
         for i in range(num_frame):
             frame = torch.index_select(z, 2, frame_indices[i])
-            compiled_decoder = (
-                self._compiled_decoder_first if i == 0 else self._compiled_decoder_rest
-            )
+            compiled_decoder = self._decoder_graph(i == 0)
             result = compiled_decoder(frame, *feat_map, first_chunk=(i == 0))
             out_frame = result[0]
             feat_map = list(result[1:])
@@ -2533,6 +2012,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
                 If return_dict is True, a [`~models.vae.DecoderOutput`] is returned, otherwise a plain `tuple` is
                 returned.
         """
+        self._reject_while_sharded("decoder")
         num_frames = z.shape[2]
         layout = self._prepare_decoder_tiles(z)
         output_heights = tuple(
@@ -2568,9 +2048,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
                 frame_indices = [torch.tensor([k], device=z.device) for k in range(num_frames)]
                 for k in range(num_frames):
                     frame = torch.index_select(tile_z, 2, frame_indices[k])
-                    compiled_decoder = (
-                        self._compiled_decoder_first if k == 0 else self._compiled_decoder_rest
-                    )
+                    compiled_decoder = self._decoder_graph(k == 0)
                     result = compiled_decoder(frame, *feat_map, first_chunk=(k == 0))
                     out_frame = result[0]
                     feat_map = list(result[1:])
@@ -2606,6 +2084,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
 
     @apply_forward_hook
     def decode(self, z, return_dict=True):
+        self._reject_while_sharded("decoder")
         if self.use_slicing and z.shape[0] > 1:
             decoded_slices = [self._decode(z_slice).sample for z_slice in z.split(1)]
             decoded = torch.cat(decoded_slices)
@@ -2614,6 +2093,254 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
         if not return_dict:
             return (decoded,)
         return DecoderOutput(sample=decoded)
+
+    # ------------------------------------------------------------------
+    # Streaming (session) decode and encode for real-time generation.
+    #
+    # The causal cache lives in a caller-owned state object (wan_streaming.py)
+    # instead of being rebuilt per call, so chunk N + 1 continues chunk N. Each
+    # latent frame still runs through the same two compiled graphs the clip
+    # decode uses (_compiled_decoder_first for the session's opening frame,
+    # _compiled_decoder_rest afterwards), so a streamed session is the same
+    # sequence of graph calls as a whole-clip _decode and adds no compiled shapes.
+    # ------------------------------------------------------------------
+    def _decoder_graph(self, first: bool):
+        """The compiled decoder for the opening/steady-state frame, else an eager wrapper."""
+        compiled = getattr(
+            self, "_compiled_decoder_first" if first else "_compiled_decoder_rest", None
+        )
+        if compiled is not None:
+            return compiled
+        # Stored outside nn.Module registration: the wrapper only aliases existing
+        # submodules and must not add duplicate keys to state_dict().
+        eager = self.__dict__.get("_eager_decoder_wrapper")
+        if eager is None:
+            eager = NeuronWanDecoder3d(self.post_quant_conv, self.decoder)
+            self.__dict__["_eager_decoder_wrapper"] = eager
+        return eager
+
+    def _reject_streaming_tiling(self, would_tile: bool) -> None:
+        # Single-device tiled streaming would need one carried cache per tile; only
+        # the patch-parallel decode (DistributedAutoencoderKLWan.decode_chunk) does that.
+        if self.use_tiling and would_tile:
+            raise NotImplementedError(
+                "single-device streaming VAE decode/encode does not support spatial tiling; "
+                "set use_tiling=False, or stream decode through DistributedAutoencoderKLWan "
+                "with patch parallelism enabled."
+            )
+
+    def _reject_while_sharded(self, side: str) -> None:
+        """Refuse an unsharded decode / encode while a spatial shard is installed on ``side``.
+
+        Args:
+            side: ``"decoder"`` or ``"encoder"``.
+
+        Raises:
+            RuntimeError: ``install_spatial_shard`` has patched that module, so its layers
+                expect a rank's block and would exchange halos instead of decoding (encoding)
+                the full frame.
+        """
+        if getattr(getattr(self, side), "_spatial_shard_installed", False):
+            wrapper = (
+                "SpatialShardedWanDecoder" if side == "decoder" else "SpatialShardedWanEncoder"
+            )
+            call = "decode_chunk" if side == "decoder" else "encode_chunk"
+            raise RuntimeError(
+                f"this VAE's {side} is spatially sharded by a {wrapper}; run it through the "
+                f"wrapper's {call}, or call the wrapper's uninstall() before an unsharded call"
+            )
+
+    def new_decode_state(self, session_id: str) -> WanStreamingDecodeState:
+        """Create an empty decoder state for a new streaming session.
+
+        Args:
+            session_id: Caller-chosen session name.
+
+        Returns:
+            An empty ``WanStreamingDecodeState``; :meth:`decode_chunk` fills its cache.
+        """
+        return WanStreamingDecodeState(session_id=session_id)
+
+    def declared_state_bytes(self, *, height: int, width: int, dtype: torch.dtype) -> int:
+        """Exact resident decoder-cache bytes per session at this pixel resolution.
+
+        Args:
+            height: Output frame height in pixels.
+            width: Output frame width in pixels.
+            dtype: Cache dtype.
+
+        Returns:
+            The bytes held by one session's decoder cache.
+        """
+        ratio = self.spatial_compression_ratio
+        probe = torch.empty(
+            1, self.config.z_dim, 1, height // ratio, width // ratio, device="meta", dtype=dtype
+        )
+        return sum(t.numel() * t.element_size() for t in self._init_feat_cache(probe))
+
+    def decode_chunk(self, latent: torch.Tensor, state: WanStreamingDecodeState) -> torch.Tensor:
+        """Decode one chunk of latent frames as the continuation of ``state``'s session.
+
+        Follows the lifecycle of upstream
+        ``vllm_omni.experimental.ar_diffusion.streaming_decode.SupportsStreamingDecode``
+        (:meth:`new_decode_state` -> ``decode_chunk`` per chunk -> :meth:`release`) but is not
+        a drop-in implementation: video output only, with no ``output_format`` /
+        ``produce_output``, and ``state`` advances only when the whole chunk succeeds (the
+        compiled graphs return fresh cache tensors rather than mutating their inputs, so a
+        failure mid-chunk leaves the session at its previous chunk boundary).
+
+        Args:
+            latent: ``[1, z_dim, T, h, w]`` in the VAE's latent space (already
+                de-normalized by the caller's latent statistics).
+            state: The session's ``WanStreamingDecodeState``.
+
+        Returns:
+            ``[1, 3, T', H, W]`` on the host, clamped to [-1, 1], where
+            ``T' = 1 + 4 (T - 1)`` for the session's first chunk and ``4 T`` afterwards.
+
+        Raises:
+            ValueError: ``latent`` is not one session's latent, or its spatial shape
+                differs from the session's.
+            NotImplementedError: Spatial tiling would be needed (single-device streaming
+                does not tile).
+            RuntimeError: A spatial shard is installed on the decoder.
+        """
+        self._reject_while_sharded("decoder")
+        if latent.ndim != 5 or latent.shape[0] != 1:
+            raise ValueError(
+                "streaming decode takes one session's latent [1, C, T, H, W]; "
+                f"got shape {tuple(latent.shape)}."
+            )
+        if latent.shape[1] != self.config.z_dim:
+            raise ValueError(
+                f"latent has {latent.shape[1]} channels, expected {self.config.z_dim}."
+            )
+        num_frames = int(latent.shape[2])
+        if num_frames == 0:
+            raise ValueError("latent must carry at least one frame.")
+        height, width = int(latent.shape[3]), int(latent.shape[4])
+        self._reject_streaming_tiling(
+            width > self.tile_sample_min_width // self.spatial_compression_ratio
+            or height > self.tile_sample_min_height // self.spatial_compression_ratio
+        )
+        state.check_spatial_shape((height, width))
+
+        start = time.perf_counter()
+        latent = to_device_dtype(latent, self.post_quant_conv.weight.device, self.dtype)
+        feat_map = state.feat_map if state.feat_map is not None else self._init_feat_cache(latent)
+        frames_decoded = state.frames_decoded
+        frames_out = []
+        for index in range(num_frames):
+            frame = torch.index_select(latent, 2, torch.tensor([index], device=latent.device))
+            # The session's opening frame -- not the call's -- takes the first-chunk
+            # path; that is what makes chunk N + 1 continue chunk N.
+            first = frames_decoded == 0
+            result = self._decoder_graph(first)(frame, *feat_map, first_chunk=first)
+            feat_map = list(result[1:])
+            frames_out.append(result[0].cpu())
+            frames_decoded += 1
+
+        out = torch.cat(frames_out, dim=2)
+        if self.config.patch_size is not None:
+            out = unpatchify(out, patch_size=self.config.patch_size)
+        out = torch.clamp(out, min=-1.0, max=1.0)
+
+        state.feat_map = feat_map
+        state.spatial_shape = (height, width)
+        state.frames_decoded = frames_decoded
+        state.chunks_done += 1
+        state.chunk_seconds.append(time.perf_counter() - start)
+        return out
+
+    def new_encode_state(self, session_id: str) -> WanStreamingEncodeState:
+        """Create an empty encoder state for a new streaming session.
+
+        Args:
+            session_id: Caller-chosen session name.
+
+        Returns:
+            An empty ``WanStreamingEncodeState``; :meth:`encode_chunk` fills its cache.
+        """
+        return WanStreamingEncodeState(session_id=session_id)
+
+    def encode_chunk(self, x: torch.Tensor, state: WanStreamingEncodeState) -> torch.Tensor:
+        """Encode one chunk of pixel frames as the continuation of ``state``'s session.
+
+        The encoder analogue of :meth:`decode_chunk`, with the same commit-on-success
+        semantics. For LingBot's image condition the session's first chunk is
+        ``[image, 8 zero frames]`` and every later chunk 12 zero frames, which reproduces a
+        whole-clip encode of ``[image, zeros...]``.
+
+        Args:
+            x: ``[1, 3, F, H, W]`` in [-1, 1]. ``F`` must be ``1 + 4k`` on the session's
+                first chunk (the opening frame encodes alone) and ``4k`` after.
+            state: The session's ``WanStreamingEncodeState``.
+
+        Returns:
+            The posterior moments ``[1, 2 * z_dim, T, h, w]`` on device, where ``T = 1 + k``
+            on the first chunk and ``k`` afterwards; the image-condition latent is the mean
+            half, ``moments.chunk(2, dim=1)[0]`` (posterior mode).
+
+        Raises:
+            ValueError: Wrong frame count or a spatial shape that differs from the session's.
+            NotImplementedError: Spatial tiling would be needed.
+            RuntimeError: A spatial shard is installed on the encoder.
+        """
+        self._reject_while_sharded("encoder")
+        if x.ndim != 5 or x.shape[0] != 1:
+            raise ValueError(
+                f"streaming encode takes one session's video [1, 3, F, H, W]; got {tuple(x.shape)}."
+            )
+        num_frames = int(x.shape[2])
+        first_chunk = state.frames_encoded == 0
+        if num_frames == 0 or (num_frames - 1 if first_chunk else num_frames) % 4:
+            raise ValueError(
+                f"a {'first' if first_chunk else 'continuation'} encode chunk needs "
+                f"{'1 + 4k' if first_chunk else '4k'} pixel frames; got {num_frames}."
+            )
+        height, width = int(x.shape[3]), int(x.shape[4])
+        self._reject_streaming_tiling(
+            width > self.tile_sample_min_width or height > self.tile_sample_min_height
+        )
+        state.check_spatial_shape((height, width))
+
+        start = time.perf_counter()
+        if self.config.patch_size is not None:
+            x = patchify(x, patch_size=self.config.patch_size)
+        encoder = self._encoder_module()
+        feat_map = state.feat_map if state.feat_map is not None else self._init_enc_feat_cache(x)
+        frames_encoded = state.frames_encoded
+        enc_chunks = []
+        offset = 0
+        while offset < num_frames:
+            span = 1 if frames_encoded == 0 else 4
+            idx = torch.arange(offset, offset + span, device=x.device)
+            chunk = torch.index_select(x, 2, idx)
+            result = encoder(chunk, *feat_map, first_chunk=(frames_encoded == 0))
+            # Bound in-flight executions: a long stream otherwise queues one graph per
+            # latent frame and can overflow the Lite execution queue.
+            await_device_tensor(result[0])
+            enc_chunks.append(result[0])
+            feat_map = list(result[1:])
+            frames_encoded += span
+            offset += span
+        out = torch.cat(enc_chunks, dim=2)
+
+        state.feat_map = feat_map
+        state.spatial_shape = (height, width)
+        state.frames_encoded = frames_encoded
+        state.chunks_done += 1
+        state.chunk_seconds.append(time.perf_counter() - start)
+        return out
+
+    @staticmethod
+    def release(state: WanStreamingDecodeState | WanStreamingEncodeState) -> None:
+        """Drop a session's cache, ending its stream (the last step of the session lifecycle).
+
+        Args:
+            state: The session's decode or encode state.
+        """
+        state.release()
 
     # ------------------------------------------------------------------
     # Encoder (image/video -> latent), compiled analogue of the decoder.
@@ -2675,6 +2402,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
         shape as diffusers, so callers (e.g. I2V ``retrieve_latents(vae.encode(...),
         "argmax")``) work unchanged.
         """
+        self._reject_while_sharded("encoder")
         if self.use_slicing and x.shape[0] > 1:
             encoded_slices = [self._encode(x_slice) for x_slice in x.split(1)]
             h = torch.cat(encoded_slices)
@@ -2685,6 +2413,55 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
             return (posterior,)
         return AutoencoderKLOutput(latent_dist=posterior)
 
+    @staticmethod
+    def _validate_i2v_condition_inputs(
+        image: torch.Tensor,
+        *,
+        num_frames: int,
+        last_image: torch.Tensor | None,
+    ) -> None:
+        if image.ndim != 5 or image.shape[2] != 1:
+            raise ValueError("image must have shape [B, C, 1, H, W]")
+        if last_image is not None and last_image.shape != image.shape:
+            raise ValueError("last_image must match image shape")
+        if num_frames < 1 or (num_frames - 1) % 4:
+            raise ValueError("num_frames must be 1 + a multiple of 4")
+        if last_image is not None and num_frames == 1:
+            raise ValueError("last_image requires num_frames to be at least 5")
+
+    def encode_i2v_condition(
+        self,
+        image: torch.Tensor,
+        *,
+        num_frames: int,
+        last_image: torch.Tensor | None = None,
+        return_dict: bool = True,
+    ):
+        """Encode I2V endpoints through the general full-video fallback.
+
+        The distributed subclass overrides this method to expand the implicit
+        zero frames lazily when tiled patch parallelism is active.
+        """
+        self._validate_i2v_condition_inputs(
+            image,
+            num_frames=num_frames,
+            last_image=last_image,
+        )
+        middle_frames = num_frames - (2 if last_image is not None else 1)
+        frames = [image]
+        if middle_frames:
+            frames.append(
+                image.new_zeros(
+                    *image.shape[:2],
+                    middle_frames,
+                    *image.shape[3:],
+                )
+            )
+        if last_image is not None:
+            frames.append(last_image)
+        video_condition = torch.cat(frames, dim=2) if len(frames) > 1 else image
+        return self.encode(video_condition, return_dict=return_dict)
+
     def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
         """Tiled spatial encode through the compiled encoder.
 
@@ -2694,6 +2471,7 @@ class NeuronAutoencoderKLWan(AutoencoderKLWan):
         overlaps on CPU. Returns the encoded latent tensor (the ``h`` fed to the
         DiagonalGaussianDistribution), matching diffusers' ``tiled_encode``.
         """
+        self._reject_while_sharded("encoder")
         _, _, num_frames, height, width = x.shape
 
         # Latent-space compression ratio (patchify pre-shrinks by patch_size).
@@ -2815,11 +2593,9 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
         is assigned a task bucket (no out-of-range rank) and the merged result
         lands on the subgroup's rank 0.
         """
-        self.distributed_executor = _NeuronDistributedVaeExecutor()
+        self.distributed_executor = NeuronDistributedVaeExecutor()
         if group is not None:
-            self.distributed_executor.group = group
-            self.distributed_executor.world_size = torch.distributed.get_world_size(group)
-            self.distributed_executor.rank = torch.distributed.get_rank(group)
+            self.distributed_executor.bind_group(group)
 
     def set_parallel_size(self, pp_size: int, mode: str = "tile") -> None:
         """Override to always use the executor's world_size as parallel size.
@@ -2904,7 +2680,7 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
                 self._compiled_decoder_first if k == 0 else self._compiled_decoder_rest
             )
             result = compiled_decoder(frame, *feat_map, first_chunk=(k == 0))
-            self.distributed_executor._await_device_tensor(result[0])
+            await_device_tensor(result[0])
             time.append(result[0])
             feat_map = list(result[1:])
         return self.distributed_executor.concat_tile_frames(time)
@@ -2939,6 +2715,7 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
     def tiled_decode(
         self, z: torch.Tensor, return_dict: bool = True
     ) -> DecoderOutput | torch.Tensor:
+        self._reject_while_sharded("decoder")
         if not self.is_distributed_enabled():
             return super().tiled_decode(z, return_dict=return_dict)
 
@@ -2951,6 +2728,86 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
             return (result,)
 
         return DecoderOutput(sample=result)
+
+    def decode_chunk(self, latent: torch.Tensor, state: WanStreamingDecodeState) -> torch.Tensor:
+        """Patch-parallel streaming decode: each rank carries its own tiles' caches.
+
+        Same session lifecycle as :meth:`NeuronAutoencoderKLWan.decode_chunk` (modelled on
+        upstream ``SupportsStreamingDecode``, not a drop-in implementation: video output only,
+        no ``output_format`` / ``produce_output``; the state advances only when the whole chunk
+        succeeds).
+
+        Collective: every rank in the group must call this in lockstep (the same contract
+        as ``tiled_decode``). With tiling and patch parallelism active, a chunk is split
+        into the same spatial tiles ``tiled_decode`` uses; every rank decodes its assigned
+        tiles' frames through the shared first/rest graphs with that tile's cache from
+        ``state.tile_feat_maps`` (keyed by grid coordinate) and the group's rank 0
+        blends them. Blending is per frame, so a streamed session reproduces the
+        whole-clip tiled decode exactly. The tile assignment is a deterministic
+        function of the grid, so each rank sees the same tiles on every chunk. Without
+        tiling / patch parallelism this is the single-device
+        :meth:`NeuronAutoencoderKLWan.decode_chunk`.
+
+        Args:
+            latent: The session's latent chunk ``[1, z_dim, T, h, w]``, identical on every
+                rank.
+            state: This rank's ``WanStreamingDecodeState`` (its tiles' caches).
+
+        Returns:
+            The chunk's frames ``[1, 3, T', H, W]`` on the host on the group's rank 0; an
+            empty tensor on the other ranks.
+
+        Raises:
+            RuntimeError: A spatial shard is installed on the decoder.
+        """
+        self._reject_while_sharded("decoder")
+        tile_latent_h = self.tile_sample_min_height // self.spatial_compression_ratio
+        tile_latent_w = self.tile_sample_min_width // self.spatial_compression_ratio
+        tiled = latent.shape[-1] > tile_latent_w or latent.shape[-2] > tile_latent_h
+        if not (self.use_tiling and tiled and self.is_distributed_enabled()):
+            return super().decode_chunk(latent, state)
+        if latent.ndim != 5 or latent.shape[0] != 1 or latent.shape[1] != self.config.z_dim:
+            raise ValueError(
+                "streaming decode takes one session's latent "
+                f"[1, {self.config.z_dim}, T, H, W]; got {tuple(latent.shape)}."
+            )
+        if self.config.patch_size is not None:
+            raise NotImplementedError("Device VAE tile merge does not support patchified output")
+        height, width = int(latent.shape[3]), int(latent.shape[4])
+        state.check_spatial_shape((height, width))
+
+        start = time.perf_counter()
+        latent = to_device_dtype(latent, self.post_quant_conv.weight.device, self.dtype)
+        frames_before = state.frames_decoded
+        pending = dict(state.tile_feat_maps or {})
+
+        def exec_tile(task: TileTask) -> torch.Tensor:
+            feat_map = pending.get(task.grid_coord)
+            if feat_map is None:
+                feat_map = self._init_feat_cache(task.tensor[0])
+            frames = []
+            for k, frame in enumerate(task.tensor):
+                first = frames_before + k == 0
+                result = self._decoder_graph(first)(frame, *feat_map, first_chunk=first)
+                await_device_tensor(result[0])
+                frames.append(result[0])
+                feat_map = list(result[1:])
+            pending[task.grid_coord] = feat_map
+            return self.distributed_executor.concat_tile_frames(frames)
+
+        result = self.distributed_executor.execute(
+            latent,
+            DistributedOperator(split=self.tile_split, exec=exec_tile, merge=self.tile_merge),
+            broadcast_result=False,
+        )
+        out = result.cpu() if result.numel() else result.new_empty(0, device="cpu")
+
+        state.tile_feat_maps = pending
+        state.spatial_shape = (height, width)
+        state.frames_decoded = frames_before + int(latent.shape[2])
+        state.chunks_done += 1
+        state.chunk_seconds.append(time.perf_counter() - start)
+        return out
 
     # ------------------------------------------------------------------
     # Patch-parallel ENCODE (image/video -> latent), the encoder analogue of the
@@ -2991,10 +2848,6 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
             for j in range(0, width, self.tile_sample_stride_width):
                 hi = min(height, i + self.tile_sample_min_height)
                 wj = min(width, j + self.tile_sample_min_width)
-                h_indices = torch.arange(i, hi, device=x.device)
-                w_indices = torch.arange(j, wj, device=x.device)
-                tile_x = torch.index_select(x, 3, h_indices)
-                tile_x = torch.index_select(tile_x, 4, w_indices)
                 tiletask_list.append(
                     TileTask(
                         len(tiletask_list),
@@ -3002,8 +2855,12 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
                             i // self.tile_sample_stride_height,
                             j // self.tile_sample_stride_width,
                         ),
-                        tile_x,
-                        workload=tile_x.shape[3] * tile_x.shape[4],
+                        # Keep split metadata-only. Every rank builds the same
+                        # task list before balancing, but only executes at most
+                        # one of the 15 production tiles. Materializing every
+                        # tile here duplicated all spatial slices on every rank.
+                        x,
+                        workload=(hi - i) * (wj - j),
                     )
                 )
         tile_spec = {
@@ -3034,7 +2891,16 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
         the encoder analogue of :meth:`tile_exec`.
         """
         encoder = self._encoder_module()
-        tile_x = task.tensor
+        source_x = task.tensor
+        row, column = task.grid_coord
+        i = row * self.tile_sample_stride_height
+        j = column * self.tile_sample_stride_width
+        hi = min(source_x.shape[3], i + self.tile_sample_min_height)
+        wj = min(source_x.shape[4], j + self.tile_sample_min_width)
+        h_indices = torch.arange(i, hi, device=source_x.device)
+        w_indices = torch.arange(j, wj, device=source_x.device)
+        tile_x = torch.index_select(source_x, 3, h_indices)
+        tile_x = torch.index_select(tile_x, 4, w_indices)
         feat_map = self._init_enc_feat_cache(tile_x)
 
         num_frames = tile_x.shape[2]
@@ -3047,10 +2913,110 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
                 f_idx = torch.arange(1 + 4 * (k - 1), 1 + 4 * k, device=tile_x.device)
             chunk = torch.index_select(tile_x, 2, f_idx)
             result = encoder(chunk, *feat_map, first_chunk=(k == 0))
-            self.distributed_executor._await_device_tensor(result[0])
+            await_device_tensor(result[0])
             time.append(result[0])
             feat_map = list(result[1:])
         return self.distributed_executor.concat_tile_frames(time)
+
+    def encode_i2v_tile_exec(
+        self,
+        task: TileTask,
+        *,
+        num_frames: int,
+        last_image: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Encode one assigned I2V tile without materializing the full video."""
+        image = task.tensor
+        row, column = task.grid_coord
+        i = row * self.tile_sample_stride_height
+        j = column * self.tile_sample_stride_width
+        hi = min(image.shape[3], i + self.tile_sample_min_height)
+        wj = min(image.shape[4], j + self.tile_sample_min_width)
+        h_indices = torch.arange(i, hi, device=image.device)
+        w_indices = torch.arange(j, wj, device=image.device)
+        first_tile = torch.index_select(image, 3, h_indices)
+        first_tile = torch.index_select(first_tile, 4, w_indices)
+        last_tile = None
+        if last_image is not None:
+            last_tile = torch.index_select(last_image, 3, h_indices)
+            last_tile = torch.index_select(last_tile, 4, w_indices)
+
+        encoder = self._encoder_module()
+        feat_map = self._init_enc_feat_cache(first_tile)
+        iter_ = 1 + (num_frames - 1) // 4
+        time = []
+        for k in range(iter_):
+            if k == 0:
+                chunk = first_tile
+            elif last_tile is not None and k == iter_ - 1:
+                chunk = torch.cat(
+                    [
+                        first_tile.new_zeros(*first_tile.shape[:2], 3, *first_tile.shape[3:]),
+                        last_tile,
+                    ],
+                    dim=2,
+                )
+            else:
+                chunk = first_tile.new_zeros(
+                    *first_tile.shape[:2],
+                    4,
+                    *first_tile.shape[3:],
+                )
+            result = encoder(chunk, *feat_map, first_chunk=(k == 0))
+            await_device_tensor(result[0])
+            time.append(result[0])
+            feat_map = list(result[1:])
+        return self.distributed_executor.concat_tile_frames(time)
+
+    def encode_i2v_condition(
+        self,
+        image: torch.Tensor,
+        *,
+        num_frames: int,
+        last_image: torch.Tensor | None = None,
+        return_dict: bool = True,
+    ):
+        """Encode an I2V condition from endpoint frames with lazy zero expansion."""
+        self._reject_while_sharded("encoder")
+        if not self.is_distributed_enabled() or not self.use_tiling:
+            return super().encode_i2v_condition(
+                image,
+                num_frames=num_frames,
+                last_image=last_image,
+                return_dict=return_dict,
+            )
+
+        self._validate_i2v_condition_inputs(
+            image,
+            num_frames=num_frames,
+            last_image=last_image,
+        )
+
+        if self.config.patch_size is not None:
+            image = patchify(image, patch_size=self.config.patch_size)
+            if last_image is not None:
+                last_image = patchify(last_image, patch_size=self.config.patch_size)
+
+        def exec_i2v_tile(task):
+            return self.encode_i2v_tile_exec(
+                task,
+                num_frames=num_frames,
+                last_image=last_image,
+            )
+
+        h = self.distributed_executor.execute(
+            image,
+            DistributedOperator(
+                split=self.encode_tile_split,
+                exec=exec_i2v_tile,
+                merge=self.encode_tile_merge,
+            ),
+            broadcast_result=True,
+        )
+        posterior = DiagonalGaussianDistribution(h)
+        if not return_dict:
+            return (posterior,)
+        return AutoencoderKLOutput(latent_dist=posterior)
 
     def encode_tile_merge(
         self,
@@ -3076,6 +3042,7 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
         )
 
     def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
+        self._reject_while_sharded("encoder")
         if not self.is_distributed_enabled():
             return super().tiled_encode(x)
 

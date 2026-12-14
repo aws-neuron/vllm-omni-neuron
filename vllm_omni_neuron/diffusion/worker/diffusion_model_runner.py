@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 import torch
 from vllm.config import LoadConfig
@@ -12,6 +13,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
+from vllm_omni_neuron.diffusion.worker import compile_cache
 from vllm_omni_neuron.lite_compat import is_lite_runtime
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,8 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
     - Compiles the full pipeline or repeated blocks when compilation is enabled
     - Supports tensor capture via ``tensor_capture`` config for accuracy debugging
     - Defaults seed-created generators to CPU while preserving caller generators
+    - Scopes the torch compile cache per configuration and rank when
+      caching-precompile is on (see ``compile_cache``)
     """
 
     def _set_default_generator_device(self, sampling_params) -> None:
@@ -67,6 +71,7 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
         memory_pool_context_fn=None,
         load_format: str | None = None,
         custom_pipeline_name: str | None = None,
+        initialize_lora: Callable[[], None] | None = None,
     ) -> None:
         if load_format == "dummy":
             return
@@ -85,8 +90,16 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
             load_format=load_format or "default",
             custom_pipeline_name=custom_pipeline_name,
         )
+        # Mirrors the base runner: pipelines that need LoRA wired before weight
+        # transfer opt in with ``requires_early_lora_init``.
+        if (
+            initialize_lora is not None
+            and getattr(self.pipeline, "requires_early_lora_init", False) is True
+        ):
+            initialize_lora()
 
         logger.info("NeuronDiffusionModelRunner: model loaded to CPU.")
+        self._check_runner_supports_pipeline()
 
         if is_lite_runtime() and self.device.type != "cpu":
             vae = getattr(self.pipeline, "vae", None)
@@ -129,6 +142,8 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
 
         # Compile pipeline using regional compilation
         if not self.od_config.enforce_eager:
+            # Before the first torch.compile, as vllm-neuron's NeuronWorker does.
+            compile_cache.configure_torchinductor_cache_dir(self.od_config)
             from vllm import envs as vllm_envs
             from vllm_neuron import envs
             from vllm_neuron.envs import get_compile_backend_name
@@ -160,16 +175,40 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
         # reference the final pipeline object (compile may return a new wrapper).
         self._patch_predict_noise_for_capture()
 
+        # Mirrors the base load_model: step-execution pipelines with chunk-boundary
+        # interaction (InteractionMixin, e.g. LingBot-World) read the coordinator at
+        # request preparation ("Model not loaded" otherwise).
+        from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+
+        self._interaction_coordinator = InteractionCoordinator.build(self.pipeline, self.od_config)
+        if hasattr(self.pipeline, "_interaction_coordinator"):
+            self.pipeline._interaction_coordinator = self._interaction_coordinator
+
+    def _check_runner_supports_pipeline(self) -> None:
+        """Refuse an AR-Diffusion pipeline (upstream's ``SupportsARDiffusionPipeline``) on a
+        runner that is not an AR-Diffusion runner: it would run without its paged KV cache."""
+        from vllm_omni.experimental.ar_diffusion.capability import SupportsARDiffusionPipeline
+        from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+        if isinstance(self.pipeline, SupportsARDiffusionPipeline) and not isinstance(
+            self, ARDiffusionModelRunner
+        ):
+            raise ValueError(
+                f"{type(self.pipeline).__name__} is an AR-Diffusion pipeline and needs the "
+                f"AR-Diffusion runner, not {type(self).__name__}: set the stage's "
+                "engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
+            )
+
     def _load_diffusers_adapter(self) -> None:
         """Load the whole-pipeline adapter without native Wan compilation hooks."""
+        from vllm_neuron import envs as vllm_neuron_envs
         from vllm_omni.diffusion.config import set_current_diffusion_config
 
-        from vllm_omni_neuron.backend import uses_native_compilation_backend
         from vllm_omni_neuron.diffusion.models.diffusers_adapter import (
             NeuronDiffusersAdapterPipeline,
         )
 
-        if self.device.type != "cpu" and not uses_native_compilation_backend():
+        if self.device.type != "cpu" and not vllm_neuron_envs.is_native_backend():
             raise ValueError(
                 "The Diffusers PoC requires VLLM_NEURON_BACKEND=neuron_native; "
                 "the legacy XLA compilation route is not supported."

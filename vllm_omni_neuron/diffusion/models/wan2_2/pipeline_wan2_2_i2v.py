@@ -599,38 +599,15 @@ class NeuronWanI2VPipeline(NeuronCFGParallelMixin, Wan22I2VPipeline):
         image = image.unsqueeze(2)
         if self.expand_timesteps:
             video_condition = image
-        elif last_image is None:
-            video_condition = torch.cat(
-                [
-                    image,
-                    image.new_zeros(
-                        image.shape[0],
-                        image.shape[1],
-                        num_frames - 1,
-                        height,
-                        width,
-                    ),
-                ],
-                dim=2,
-            )
+            encoded_condition = self.vae.encode(video_condition)
         else:
-            last_image = last_image.unsqueeze(2)
-            video_condition = torch.cat(
-                [
-                    image,
-                    image.new_zeros(
-                        image.shape[0],
-                        image.shape[1],
-                        num_frames - 2,
-                        height,
-                        width,
-                    ),
-                    last_image,
-                ],
-                dim=2,
+            encoded_condition = self.vae.encode_i2v_condition(
+                image,
+                num_frames=num_frames,
+                last_image=None if last_image is None else last_image.unsqueeze(2),
             )
 
-        latent_condition = retrieve_latents(self.vae.encode(video_condition), sample_mode="argmax")
+        latent_condition = retrieve_latents(encoded_condition, sample_mode="argmax")
         if latent_condition.shape[0] != batch_size:
             latent_condition = torch.cat([latent_condition] * batch_size, dim=0)
 

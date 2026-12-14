@@ -1,0 +1,27 @@
+# TeaCache for 720p_t2v (CFG, guidance 6.0) — 64-core, 121 frames.
+#
+# 720x1280 by default; the coefficients and threshold are calibrated for 720p only. Otherwise identical
+# to hunyuan_stage_tp4cp8cfg2_121f_teacache_480p.yaml.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 720
+      width: 1280
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      cache_backend: tea_cache
+      cache_config:
+        rel_l1_thresh: 0.06
+        coefficients: [0.0, -29.476339649621536, 18.857522693639236, -1.7276256842189464, 0.07276833742114017]
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 8
+        cfg_parallel_size: 2

@@ -1,0 +1,27 @@
+# CFG parallelism — 64-core, TP4 x CP8 x CFG2, 121 frames. CFG VARIANTS ONLY (480p_t2v, 720p_t2v).
+#
+# Each CFG half (TP4 x CP8) runs one guidance branch. Do NOT run 480p_t2v_distilled with this config:
+# it has no second branch to parallelize.
+#
+# NEURON_RT_CC_CHUNK_SIZE stays at the runtime default; the CP16 configs raise it.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 480
+      width: 848
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      parallel_config:
+        tensor_parallel_size: 4
+        # The CP degree (upstream reads it from this field); CP > 1 runs ring attention unless
+        # model_config.enable_ring_attention is false (K/V all-gather).
+        ring_degree: 8
+        cfg_parallel_size: 2
