@@ -103,3 +103,24 @@ FLUX3_ACTION_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
+
+# Topology for Omni-Reason-1 (https://huggingface.co/Omni-Reason/Omni-Reason-1; ``model_index.json``
+# ``_class_name="OmniReasonPipeline"``), served by the contrib model in ``contrib/models/omni_reason``:
+# one diffusion stage that runs its own text encoder and VAE. vLLM-Omni ships no Omni-Reason topology.
+OMNI_REASON_PIPELINE = PipelineConfig(
+    model_type="omni_reason",
+    model_arch="OmniReasonPipeline",
+    diffusers_class_name="OmniReasonPipeline",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="dit",
+            execution_type=StageExecutionType.DIFFUSION,
+            input_sources=(),
+            final_output=True,
+            final_output_type="video",
+            model_arch="OmniReasonPipeline",
+        ),
+    ),
+)
