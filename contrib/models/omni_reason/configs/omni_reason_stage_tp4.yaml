@@ -1,0 +1,20 @@
+# Omni-Reason-1 video-to-video: one diffusion stage, TP4 on one Trainium2 chip (4 NeuronCores at LNC=2).
+# DiT TP4 (masked self-attention via attention_cte key bounds), Gemma-3 TP4 on the same cores, video VAE on Neuron
+# (encode on the last rank, decode on rank 0). Warm-up compiles the shipped buckets at startup (~6-7 min).
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-3"
+    engine_args:
+      model_class_name: OmniReasonPipeline
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+        cfg_parallel_size: 1
+      model_config:
+        video_vae: neuron        # neuron | host
+        text_device: neuron      # neuron | host
+        optimization: reuse      # reuse (reference sampling) | fast (prefix reuse, opt-in)
+        ffn: torch               # torch | nki | nki_fp8 (opt-in, ~1.5 dB lower)
+        warmup: "[[25,0,0],[49,0,1],[97,0,0]]"   # [frames, ref videos, ref images] shapes compiled at startup
