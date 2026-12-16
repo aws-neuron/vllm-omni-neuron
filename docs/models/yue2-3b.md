@@ -68,7 +68,8 @@ supply the score instead of generating it. Prompts are token ids built with vLLM
 | `model_config.ar_bucket` | 1 | 8192 | Padded length of the AR sequence the NAR attends to |
 | `model_config.vae_path` | 1 | `m-a-p/YuE2-Vae` | VAE checkpoint, a Hugging Face ID or a local directory |
 | `model_config.layers_per_graph` | 1 | 7 | Transformer layers per compiled graph. One graph over all 28 layers of a 2.5-minute clip exceeds the compiler's instruction limit (`NCC_EBVF030`) |
-| `model_config.query_tile` | 1 | 1024 | Attention rows per matmul. Bounds the score tensor on a 12 GiB core (LNC 1) |
+| `model_config.attention` | 1 | `torch` | The NAR's velocity attention. `torch` is explicit matmul + mask + softmax; `flash` runs vLLM-Neuron's `flash_attention` (see below) |
+| `model_config.query_tile` | 1 | 1024 | Attention rows per matmul, the `torch` attention only. Bounds the score tensor on a 12 GiB core (LNC 1) |
 | `model_config.vae_window` | 1 | 160 | Latent frames per decoder call |
 
 `NEURON_LOGICAL_NC_CONFIG` selects the core size for both stages: 1 (12 GiB) or 2 (two
@@ -80,11 +81,15 @@ The NAR follows vLLM-Omni's `CachedNAR`: the AR sequence goes once through the A
 each layer's K/V are kept (prefill), then every ODE evaluation runs the latent positions
 through the NAR branch against `[cached AR K/V ; NAR K/V]` (velocity). For a NeuronCore:
 
-- **Static shapes.** The clip length is fixed and the AR sequence is padded to `ar_bucket`;
-  pad keys are masked.
-- **Explicit attention.** matmul, additive mask, softmax (FP32), matmul, tiled over the
-  query rows. In the velocity graphs the two query heads that share a K/V head are stacked
-  as rows of one matmul, so K/V are not expanded.
+- **Static shapes.** The clip length is fixed and the AR sequence is padded to `ar_bucket`.
+- **Attention.** `attention: torch` writes it out: matmul, additive mask over the pad keys,
+  softmax (FP32), matmul, tiled over the query rows, with the two query heads that share a
+  K/V head stacked as rows of one matmul so K/V are not expanded. `attention: flash` hands
+  the velocity attention to vLLM-Neuron's `flash_attention` instead, which covers the same
+  three things natively: grouped-query attention without a copy, the AR cache as a prefix
+  whose real length is a runtime tensor (`k_prior` / `prior_used_len`, so the pad keys are
+  never read and need no mask), and an online softmax maximum. The prefill keeps the
+  explicit causal attention.
 - **Several graphs.** The stack is cut into groups of `layers_per_graph` layers, one
   prefill graph and one velocity graph per group.
 - **Host side.** Embedding lookup, the timestep embedding, RoPE tables and the midpoint
@@ -101,17 +106,26 @@ card's `tonight-awake` example, `cot=full`, second request after compilation:
 | | LNC 1 | LNC 2 |
 |---|---|---|
 | ABC phase | 36.1 s (2086 tokens) | 32.4 s (2380 tokens) |
-| Semantic phase + NAR + VAE | 150.9 s | 99.3 s |
+| Semantic phase + NAR + VAE, `attention: torch` | 150.9 s | 99.3 s |
 
 The ABC score is sampled, so its length differs between runs. Standalone, on one LNC 1
-core, the NAR takes 82 s and the VAE 3.4 s; the first request also compiles (about 8
-minutes for the NAR graphs, 90 s for the VAE).
+core, the NAR takes 82.1 s with `attention: torch` and 32.4 s with `attention: flash`, and
+the VAE 3.4 s. The first request also compiles (about 8 minutes for the NAR graphs with
+`torch`, 16 with `flash`, and 90 s for the VAE).
 
-**Accuracy.** The plugin's NAR against the same graphs with expanded K/V heads, same tokens
-and seed, on Neuron: cosine 0.999967, relative L2 0.8%. That earlier version was compared
-with the released FP32 CPU code on a 20 s clip: NAR cosine 0.99988 (relative L2 1.6%), VAE
-SNR 112.6 dB. No CPU reference was run at 2.5 minutes, and audio quality was not evaluated
-by listening tests.
+One velocity attention of this clip, measured on its own on one LNC 1 core: 49 ms with
+`torch` and 11 ms with `flash`.
+
+**Accuracy.** The `flash` attention against the `torch` one, same song and seed, over the
+whole ODE: cosine 0.999968, relative L2 0.8%. On one velocity attention against an FP32
+reference, `flash` is the closer of the two (cosine 0.999962 against 0.99983, relative L2
+0.9% against 1.8%): the `torch` path normalizes each query tile separately.
+
+The `torch` NAR against the same graphs with expanded K/V heads, same tokens and seed, on
+Neuron: cosine 0.999967, relative L2 0.8%. That earlier version was compared with the
+released FP32 CPU code on a 20 s clip: NAR cosine 0.99988 (relative L2 1.6%), VAE SNR
+112.6 dB. No CPU reference was run at 2.5 minutes, and audio quality was not evaluated by
+listening tests.
 
 ## Limitations
 
@@ -128,5 +142,11 @@ by listening tests.
   `/v1/completions` does not take `modalities`, so the ABC phase cannot be requested on its
   own there, and `/v1/audio/speech` uses vLLM-Omni's YuE2 adapter for its one-stage pipeline.
 - **One core per stage.** Replicas of either stage and TP for the NAR were not tested.
+  With several acoustic workers on one instance, `attention: flash` needs a core pair per
+  worker at LNC 1: two flash workers on the two cores of a pair do not both start
+  (`TDRV:dma_ring_alloc Failed to allocate TX ring` for a `qSPSpillReload` queue), where
+  `attention: torch` packs one worker per core. Measured with the standalone engine rather
+  than through this plugin: one flash worker per pair starts reliably, and at LNC 2 the same
+  pair runs the NAR in 17.3 s instead of 32.2 s.
 - **One chunk.** Songs longer than the AR context (upstream's multi-chunk synthesis) are
   not supported.

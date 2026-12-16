@@ -73,7 +73,13 @@ class NeuronYue2AcousticPipeline(nn.Module, SupportAudioOutput):
         vae_path (str): the VAE checkpoint. Default ``m-a-p/YuE2-Vae``.
         layers_per_graph (int): transformer layers per compiled graph. Default 7.
         query_tile (int): attention rows per matmul; raise it when the core has memory to
-            spare (LNC 2). Default 1024.
+            spare (LNC 2). Used by the ``torch`` attention only. Default 1024.
+        attention (str): the NAR's velocity attention. ``torch`` (default) is explicit
+            matmul + additive mask + softmax; ``flash`` runs vLLM-Neuron's
+            ``flash_attention``, which takes the AR cache as a prefix of runtime length and
+            needs no mask (11 ms against 49 ms per velocity attention of a 2.5-minute clip on
+            one LNC 1 core, and closer to an fp32 reference: cosine 0.999962 against
+            0.99983). It falls back to torch where the kernel cannot run.
         vae_window (int): latent frames per decoder call. Default 160.
     """
 
@@ -97,6 +103,7 @@ class NeuronYue2AcousticPipeline(nn.Module, SupportAudioOutput):
             dtype=dtype,
             layers_per_graph=int(options.get("layers_per_graph", 7)),
             query_tile=int(options.get("query_tile", 1024)),
+            attention=str(options.get("attention", "torch")),
         )
         self.vae_decoder = Yue2VaeDecoder(
             options.get("vae_path") or DEFAULT_VAE, window=int(options.get("vae_window", 160))

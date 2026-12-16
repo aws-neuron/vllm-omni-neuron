@@ -30,6 +30,7 @@ from vllm_omni_neuron.diffusion.models.yue2.yue2_transformer import (  # noqa: E
     Yue2NAR,
     attend_causal,
     attend_keys,
+    attend_keys_flash,
 )
 
 PREFIX = [stage_input.EOD, 11, 12, stage_input.ABC_START, 13, stage_input.ABC_END, MUSIC_START]
@@ -98,6 +99,30 @@ def test_attend_causal_matches_sdpa(tile):
     torch.testing.assert_close(attend_causal(q, k, v, mask, tile), want, atol=1e-5, rtol=1e-5)
 
 
+def test_attend_keys_flash_matches_attend_keys():
+    """The flash path's wiring: the AR cache as a d-major prefix of ``used`` real keys, the
+    NAR's own K/V as the current chunk, and the query heads sharing a K/V head. Off Trainium
+    ``flash_attention`` runs its own torch fallback, so this checks the layouts and the
+    prefix length, not the kernel."""
+    torch.manual_seed(0)
+    bucket, used, nar_len = 19, 12, 7
+    q = torch.randn(nar_len, 4, 8)
+    k = torch.randn(bucket + nar_len, 2, 8)
+    v = torch.randn(bucket + nar_len, 2, 8)
+    # The padding the kernel must not read: between the real prefix and the NAR's own keys.
+    key_mask = torch.zeros(1, bucket + nar_len)
+    key_mask[:, used:bucket] = MASKED
+    want = attend_keys(q, k, v, key_mask, tile=4096)
+
+    ar_k = k[:bucket].permute(1, 2, 0).contiguous()  # [Hkv, D, bucket]
+    ar_v = k.new_tensor(v[:bucket].transpose(0, 1))  # [Hkv, bucket, D]
+    got = attend_keys_flash(
+        q, k[bucket:], v[bucket:], ar_k, ar_v, torch.tensor([used], dtype=torch.int32)
+    )
+    assert got.shape == want.shape
+    torch.testing.assert_close(got, want, atol=2e-4, rtol=2e-4)
+
+
 TINY = {
     "hidden_size": 32, "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
     "head_dim": 8, "intermediate_size": 48, "vocab_size": CODEC_OFFSET + 40, "rms_norm_eps": 1e-6,
@@ -164,6 +189,20 @@ def test_nar_is_invariant_to_bucket_tiling_and_graph_split(tiny_checkpoint):
         {"ar_bucket": 40, "layers_per_graph": 1, "query_tile": 10},  # all together
     ):
         torch.testing.assert_close(_latents(tiny_checkpoint, **kwargs), want, atol=2e-4, rtol=2e-4)
+
+
+def test_nar_flash_attention_matches_the_torch_path(tiny_checkpoint):
+    """``attention="flash"`` must produce the same latents as the explicit attention. The
+    padded bucket is where the two differ most: the mask excludes the pad keys, the kernel's
+    prefix length never reads them."""
+    want = _latents(tiny_checkpoint, ar_bucket=64, layers_per_graph=4, query_tile=4096)
+    got = _latents(tiny_checkpoint, ar_bucket=64, layers_per_graph=4, attention="flash")
+    torch.testing.assert_close(got, want, atol=2e-4, rtol=2e-4)
+
+
+def test_nar_rejects_an_unknown_attention(tiny_checkpoint):
+    with pytest.raises(ValueError, match="attention must be"):
+        Yue2NAR(tiny_checkpoint, frames=12, ar_bucket=24, attention="nope")
 
 
 def test_nar_depends_on_the_seed_and_the_tokens(tiny_checkpoint):

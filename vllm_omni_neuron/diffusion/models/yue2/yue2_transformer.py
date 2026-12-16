@@ -203,20 +203,58 @@ def attend_keys(q, k, v, key_mask, tile: int):
     return torch.cat(outputs, dim=1).reshape(heads, rows, dim).transpose(0, 1)
 
 
+def attend_keys_flash(q, k, v, ar_k, ar_v, used_len):
+    """`attend_keys` through vLLM-Neuron's ``flash_attention`` (nkilib's attention_cte).
+
+    Three things of its contract match what the NAR needs, and remove work this file used to
+    do by hand: grouped-query attention is native (the 16 query heads read the 8 K/V heads
+    without a copy), the AR cache goes in as a prefix whose real length is a runtime tensor
+    (``k_prior`` / ``prior_used_len``), so the bucket's padding never enters the softmax and
+    needs no mask, and the softmax maximum is taken online, so no bound is involved.
+
+    Prefix caching requires ``scale=1.0``, so the queries carry the scale.
+
+    q [Tq, H, D]; k, v the NAR's own [Tn, Hkv, D]; ``ar_k`` the cached AR keys d-major
+    [Hkv, D, ar_bucket] and ``ar_v`` token-major [Hkv, ar_bucket, D]; ``used_len`` the real
+    prefix length, an int32 [1] tensor.
+
+    Returns [Tq, H, D], as `attend_keys` does.
+    """
+    from vllm_neuron.functional.attention.attention_cte import flash_attention
+
+    scale = q.shape[-1] ** -0.5
+    out = flash_attention(
+        (q.transpose(0, 1).float() * scale).to(q.dtype).contiguous(),  # [H, Tq, D]
+        k.permute(1, 2, 0).contiguous(),  # d-major [Hkv, D, Tn]
+        v.transpose(0, 1).contiguous(),  # [Hkv, Tn, D]
+        scale=1.0,
+        causal_mask=False,
+        k_prior=ar_k,
+        v_prior=ar_v,
+        prior_used_len=used_len,
+    )
+    out = out[0] if isinstance(out, tuple) else out
+    return out.transpose(0, 1)
+
+
 class PrefillGroup(nn.Module):
     """AR branch over the padded prefix for a group of layers.
 
-    Returns the hidden state for the next group and this group's K and V, [group, T, Hkv, D].
+    Returns the hidden state for the next group and this group's K and V, [group, T, Hkv, D],
+    or with `flash` d-major K [group, Hkv, D, T] and token-major V [group, Hkv, T, D] -- the
+    layout `attend_keys_flash` passes as its prefix, transposed here inside the graph rather
+    than on the host (which would hold both layouts of a ~1 GB cache at once).
     With `last` the final layer only projects its K/V: its output feeds nothing.
     """
 
-    def __init__(self, layers, tile: int, last: bool = False):
+    def __init__(self, layers, tile: int, last: bool = False, flash: bool = False):
         super().__init__()
         self.norms = nn.ModuleList(layer.input_layernorm for layer in layers)
         self.attns = nn.ModuleList(layer.self_attn for layer in layers)
         self.post_norms = nn.ModuleList(layer.post_attention_layernorm for layer in layers)
         self.mlps = nn.ModuleList(layer.mlp for layer in layers)
         self.tile, self.last = tile, last
+        self.flash = flash
 
     def forward(self, x, cos, sin, causal_mask):
         keys, values = [], []
@@ -225,8 +263,12 @@ class PrefillGroup(nn.Module):
             zip(self.norms, self.attns, self.post_norms, self.mlps)
         ):
             q, k, v = attn.project_qkv(norm(x), cos, sin)
-            keys.append(k)
-            values.append(v)
+            if self.flash:
+                keys.append(k.permute(1, 2, 0).contiguous())
+                values.append(v.transpose(0, 1).contiguous())
+            else:
+                keys.append(k)
+                values.append(v)
             if self.last and index == final:
                 break
             h = attend_causal(q, k, v, causal_mask, self.tile)
@@ -243,7 +285,13 @@ class VelocityGroup(nn.Module):
     """
 
     def __init__(
-        self, model: Yue2AcousticModel, layers, tile: int, pos_emb=None, last: bool = False
+        self,
+        model: Yue2AcousticModel,
+        layers,
+        tile: int,
+        pos_emb=None,
+        last: bool = False,
+        flash: bool = False,
     ):
         super().__init__()
         self.norms = nn.ModuleList(layer.nar_input_layernorm for layer in layers)
@@ -251,6 +299,7 @@ class VelocityGroup(nn.Module):
         self.pre_mlp_norms = nn.ModuleList(layer.nar_pre_mlp_layernorm for layer in layers)
         self.mlps = nn.ModuleList(layer.nar_mlp for layer in layers)
         self.tile, self.first, self.last = tile, pos_emb is not None, last
+        self.flash = flash
         if self.first:
             self.vae2llm = model.vae2llm
             self.register_buffer("pos_emb", pos_emb)
@@ -258,15 +307,20 @@ class VelocityGroup(nn.Module):
             self.final_norm, self.llm2vae = model.model.norm, model.llm2vae
 
     def forward(self, x, time_emb, ar_k, ar_v, cos, sin, key_mask):
+        """``key_mask`` is the additive [1, Sk] mask, or with ``flash`` the real prefix length
+        as an int32 [1] tensor; with ``flash`` ``ar_k`` is d-major."""
         if self.first:
             x = self.vae2llm(F.pad(x, (0, 0, 1, 1))) + time_emb + self.pos_emb
         for index, (norm, attn, pre_mlp_norm, mlp) in enumerate(
             zip(self.norms, self.attns, self.pre_mlp_norms, self.mlps)
         ):
             q, k, v = attn.project_qkv(norm(x), cos, sin)
-            k = torch.cat((ar_k[index], k))
-            v = torch.cat((ar_v[index], v))
-            h = attend_keys(q, k, v, key_mask, self.tile)
+            if self.flash:
+                h = attend_keys_flash(q, k, v, ar_k[index], ar_v[index], key_mask)
+            else:
+                h = attend_keys(
+                    q, torch.cat((ar_k[index], k)), torch.cat((ar_v[index], v)), key_mask, self.tile
+                )
             x = x + attn.o_proj(h.flatten(1))
             x = x + mlp(pre_mlp_norm(x))
         if self.last:
@@ -290,6 +344,7 @@ class Yue2NAR:
         dtype=torch.bfloat16,
         layers_per_graph: int = 7,
         query_tile: int = 1024,
+        attention: str = "torch",
     ):
         from safetensors.torch import load_file
 
@@ -297,6 +352,9 @@ class Yue2NAR:
         self.config = config = json.loads((checkpoint / "config.json").read_text())
         self.frames, self.ar_bucket, self.dtype = frames, ar_bucket, dtype
         self.nar_length = frames + 2  # LATENT_START + frames + LATENT_END
+        if attention not in ("torch", "flash"):
+            raise ValueError(f"attention must be 'torch' or 'flash', got {attention!r}")
+        self.attention = attention
         if ar_bucket + self.nar_length > config["max_position_embeddings"]:
             raise ValueError("AR bucket + clip length exceeds the model context")
 
@@ -326,7 +384,12 @@ class Yue2NAR:
         layers = list(self.model.model.layers)
         groups = [layers[i : i + layers_per_graph] for i in range(0, len(layers), layers_per_graph)]
         self.prefill = [
-            PrefillGroup(group, query_tile // 2, last=index == len(groups) - 1)
+            PrefillGroup(
+                group,
+                query_tile // 2,
+                last=index == len(groups) - 1,
+                flash=attention == "flash",
+            )
             for index, group in enumerate(groups)
         ]
         self.velocity = [
@@ -336,6 +399,7 @@ class Yue2NAR:
                 query_tile,
                 pos_emb if index == 0 else None,
                 last=index == len(groups) - 1,
+                flash=attention == "flash",
             )
             for index, group in enumerate(groups)
         ]
@@ -404,9 +468,14 @@ class Yue2NAR:
             torch.arange(ar_length, ar_length + self.nar_length), head_dim, base
         )
         cos, sin = cos.to(self.device), sin.to(self.device)
-        key_mask = torch.zeros((1, self.ar_bucket + self.nar_length), dtype=torch.float32)
-        key_mask[:, ar_length : self.ar_bucket] = MASKED
-        key_mask = key_mask.to(self.device)
+        if self.attention == "flash":
+            # The prefill graphs already emitted the prefix layout, so ``key_mask`` only
+            # carries the real length: the bucket's padding is never read and needs no mask.
+            key_mask = torch.tensor([ar_length], dtype=torch.int32).to(self.device)
+        else:
+            key_mask = torch.zeros((1, self.ar_bucket + self.nar_length), dtype=torch.float32)
+            key_mask[:, ar_length : self.ar_bucket] = MASKED
+            key_mask = key_mask.to(self.device)
 
         def velocity(state, t):
             x, time_emb = state.to(self.device), self._time_emb(t).to(self.device)
