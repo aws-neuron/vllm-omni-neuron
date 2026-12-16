@@ -70,12 +70,14 @@ def register_pipeline_topologies() -> None:
             FLUX1_PIPELINE,
             FLUX3_ACTION_PIPELINE,
             MINIMAX_H3_PIPELINE,
+            OMNI_REASON_PIPELINE,
             WAN2_2_I2V_PIPELINE,
         )
 
         register_pipeline(WAN2_2_I2V_PIPELINE)
         register_pipeline(FLUX1_PIPELINE)
         register_pipeline(MINIMAX_H3_PIPELINE)
+        register_pipeline(OMNI_REASON_PIPELINE)
         register_pipeline(FLUX3_ACTION_PIPELINE)
         _topologies_registered = True
     finally:
