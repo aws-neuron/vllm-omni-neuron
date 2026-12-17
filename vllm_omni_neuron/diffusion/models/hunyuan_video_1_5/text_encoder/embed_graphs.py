@@ -13,7 +13,8 @@ import torch.nn as nn
 
 
 class QwenPromptEmbedGraph(nn.Module):
-    """Qwen2.5-VL forward plus hidden-state pick, prefix crop and dtype cast.
+    """Qwen2.5-VL forward from the looked-up token embeddings, plus hidden-state pick, prefix crop and
+    dtype cast.
 
     Args:
         encoder: the (TP-sharded) ``Qwen2_5_VLTextModel``.
@@ -29,9 +30,9 @@ class QwenPromptEmbedGraph(nn.Module):
         self.crop_start = crop_start
         self.skip = skip
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         hidden = self.encoder(
-            input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True
+            inputs_embeds=inputs_embeds, attention_mask=attention_mask, output_hidden_states=True
         ).hidden_states[-(self.skip + 1)]
         return hidden[:, self.crop_start :].to(dtype=self.dtype)
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-omni-neuron"
-version = "0.32.0.0.3.0"
+version = "0.32.0.0.4.0"
 description = "vLLM-Omni Neuron backend plugin for diffusion model inference on AWS Trainium/Inferentia"
 license = "Apache-2.0"
 authors = [
@@ -37,6 +37,11 @@ python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 pythonpath = "."
+# The nki-library-testing wheel registers a pytest plugin that every session auto-loads. It imports
+# nkilib_src, which a base without the standalone nki-library lacks (test/kernels installs an
+# alias), so there it stops every session; once loaded it rewrites -m. Block it here;
+# test/kernels/conftest.py re-enables it for that directory.
+addopts = "-p no:nkilib_testing"
 markers = [
     "neuron: requires real Neuron hardware (/dev/neuron* present)",
     "tiny: tiny variant (smaller inputs, fewer layers)",
@@ -46,19 +51,32 @@ markers = [
 [tool.coverage.run]
 # NKI kernels run only on Neuron devices, so CPU unit tests cannot cover them. Reported
 # coverage is for the Python code that unit tests can reach.
-omit = ["vllm_omni_neuron/kernels/nkilib/*", "vllm_omni_neuron/kernels/nkilib_ltx2/*"]
+omit = ["vllm_omni_neuron/kernels/*/nkilib/*", "vllm_omni_neuron/kernels/*/nkilib_ltx2/*"]
+# Measure the worker processes that the Omni engine starts, and save their data when the engine
+# stops them with SIGTERM.
+patch = ["subprocess", "_exit"]
+sigterm = true
+
+# Minimum unit test coverage in percent. ci/coverage_check.py fails a PR's unit test job
+# when line or branch coverage is below these. Raise them as coverage goes up.
+[tool.vllm_omni_neuron.coverage]
+min_line_percent = 83.5
+min_branch_percent = 70.5
+# Minimum percent of the executable lines that a PR adds or changes that the unit tests
+# run. While it is at or above the package's line coverage, no PR's added lines can lower it.
+min_diff_line_percent = 80.0
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# vllm_omni_neuron/kernels/nkilib and vllm_omni_neuron/kernels/nkilib_ltx2 hold NKI kernel sources
-# from KaenaNeuronKernelLibrary. They follow the conventions of that library, so ruff does not
-# check or format them.
+# vllm_omni_neuron/kernels/<model>/nkilib and vllm_omni_neuron/kernels/ltx2/nkilib_ltx2 hold NKI
+# kernel sources from KaenaNeuronKernelLibrary. They follow the conventions of that library, so
+# ruff does not check or format them.
 # third_party/VBench is a pinned submodule of upstream VBench, vendored verbatim so scores stay
 # comparable — linting it would force divergence from the tag we pin. Same reasoning as nkilib.
 extend-exclude = [
-    "vllm_omni_neuron/kernels/nkilib",
-    "vllm_omni_neuron/kernels/nkilib_ltx2",
+    "vllm_omni_neuron/kernels/*/nkilib",
+    "vllm_omni_neuron/kernels/*/nkilib_ltx2",
     "third_party/VBench",
 ]
 

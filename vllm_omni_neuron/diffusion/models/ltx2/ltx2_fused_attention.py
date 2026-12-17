@@ -32,8 +32,8 @@ from vllm_omni_neuron import envs
 
 logger = logging.getLogger(__name__)
 
-#: The kernel, from the vendored copy of its library (see ``kernels/nkilib_ltx2``).
-_KERNEL_MODULE = "vllm_omni_neuron.kernels.nkilib_ltx2.experimental.attention.attention_ltx2"
+#: The kernel, from the vendored copy of its library (see ``kernels/ltx2/nkilib_ltx2``).
+_KERNEL_MODULE = "vllm_omni_neuron.kernels.ltx2.nkilib_ltx2.experimental.attention.attention_ltx2"
 
 
 @dataclass(frozen=True)

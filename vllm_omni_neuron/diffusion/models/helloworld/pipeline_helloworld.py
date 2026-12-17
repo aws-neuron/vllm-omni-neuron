@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from vllm_neuron.nn.cpl import ColumnParallelLinear
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 
@@ -64,4 +65,6 @@ class HelloWorldPipeline(nn.Module):
         dtype = next(self.transformer.parameters()).dtype
         x = self.input.to(dtype=dtype)
         output = self.transformer(x)
+        if isinstance(output, AsyncCollectiveTensor):
+            output = output.wait()
         return DiffusionOutput(output=output)

@@ -15,6 +15,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_world_size,
+    get_pipeline_parallel_world_size,
     initialize_model_parallel,
 )
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -39,22 +40,26 @@ def _tp_replica_groups(tp_size: int, world_size: int) -> list[list[int]]:
     return [list(range(base, base + tp_size)) for base in range(0, world_size, tp_size)]
 
 
-def _cp_replica_groups(tp_size: int, cp_size: int, cfg_size: int) -> list[list[int]]:
-    """CP partition: strided by ``tp_size`` within each CFG replica, offset by the
-    replica base (``cfg_rank * tp*cp``) so the partition spans the whole world.
+def _cp_replica_groups(
+    tp_size: int, cp_size: int, cfg_size: int, pp_size: int = 1
+) -> list[list[int]]:
+    """CP partition: strided by ``tp_size`` within each ``tp*cp`` block of ranks. Each
+    (PP stage, CFG rank) pair owns one block, so the partition spans the whole world.
 
     e.g. tp4, cp4, cfg2 -> [[0,4,8,12],[1,5,9,13], ..., [16,20,24,28], ...].
     """
     replica = tp_size * cp_size
     return [
-        [tp_rank + cp_rank * tp_size + cfg_rank * replica for cp_rank in range(cp_size)]
-        for cfg_rank in range(cfg_size)
+        [tp_rank + cp_rank * tp_size + block * replica for cp_rank in range(cp_size)]
+        for block in range(pp_size * cfg_size)
         for tp_rank in range(tp_size)
     ]
 
 
-def _cfg_replica_groups(tp_size: int, cp_size: int, cfg_size: int) -> list[list[int]]:
-    """CFG partition: pair the corresponding rank of each replica, stride ``tp*cp``.
+def _cfg_replica_groups(
+    tp_size: int, cp_size: int, cfg_size: int, pp_size: int = 1
+) -> list[list[int]]:
+    """CFG partition: pair the corresponding rank of each CFG replica, stride ``tp*cp*pp``.
 
     e.g. tp4, cp4, cfg2 (replica=16) -> [[0,16],[1,17], ..., [15,31]].
 
@@ -62,7 +67,7 @@ def _cfg_replica_groups(tp_size: int, cp_size: int, cfg_size: int) -> list[list[
     tp4 x cp4 x cfg2 topology (all 32 ranks, TP/CP/CFG); see
     test/unit/test_neuron_wan_replica_groups.py.
     """
-    replica = tp_size * cp_size
+    replica = tp_size * cp_size * pp_size
     world_size = replica * cfg_size
     return [list(range(base, world_size, replica)) for base in range(replica)]
 
@@ -106,7 +111,7 @@ def _log_lnc1_cfg_fallback(tp_size: int, cp_size: int, cfg_size: int) -> None:
     )
 
 
-def _supports_physical_mesh(tp_size: int, cp_size: int, cfg_size: int) -> bool:
+def _supports_physical_mesh(tp_size: int, cp_size: int, cfg_size: int, pp_size: int = 1) -> bool:
     """True iff the validated physical-mesh layout applies to this world.
 
     The Trn2 non-contiguous fabric has a length-8 row axis; a ``world``-rank job
@@ -123,9 +128,13 @@ def _supports_physical_mesh(tp_size: int, cp_size: int, cfg_size: int) -> bool:
     :data:`_PHYSICAL_MESH_PLATFORMS` (currently Trn2) have a confirmed-routable
     tp_contiguous mesh. Everything else, including Trn3, falls back to Omni's
     arithmetic groups.
+    The physical mesh does not support pipeline parallelism: with ``pp_size > 1`` this
+    always returns False.
     """
     # Coerce unset dims (config may leave them None) to 1 so this never crashes.
     tp_size, cp_size, cfg_size = tp_size or 1, cp_size or 1, cfg_size or 1
+    if (pp_size or 1) > 1:
+        return False
     layout_a = cp_size == 8 and tp_size * cfg_size == 8
     layout_b = tp_size == 8 and cp_size > 1
     if not (layout_a or layout_b):
@@ -169,7 +178,7 @@ def _supports_physical_mesh(tp_size: int, cp_size: int, cfg_size: int) -> bool:
 
 
 def mesh_tp_cp_cfg_groups(
-    tp_size: int, cp_size: int, cfg_size: int
+    tp_size: int, cp_size: int, cfg_size: int, pp_size: int = 1
 ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
     """Return ``(tp_groups, cp_groups, cfg_groups)`` as PHYSICAL-mesh rank lists.
 
@@ -178,14 +187,15 @@ def mesh_tp_cp_cfg_groups(
     Falls back to the arithmetic (contiguous-stride) partitions when the physical
     mesh does not apply (see :func:`_supports_physical_mesh`).
 
-    Every returned partition covers ``range(tp*cp*cfg)`` exactly once.
+    Every returned partition covers ``range(tp*cp*pp*cfg)`` exactly once, in omni's
+    ``tp-sp-pp-cfg-dp`` rank order, so each PP stage has its own TP and CP groups.
     """
-    world = tp_size * cp_size * cfg_size
+    world = tp_size * cp_size * pp_size * cfg_size
 
-    if not _supports_physical_mesh(tp_size, cp_size, cfg_size):
+    if not _supports_physical_mesh(tp_size, cp_size, cfg_size, pp_size):
         tp_g = _tp_replica_groups(tp_size, world)
-        cp_g = _cp_replica_groups(tp_size, cp_size, cfg_size)
-        cfg_g = _cfg_replica_groups(tp_size, cp_size, cfg_size)
+        cp_g = _cp_replica_groups(tp_size, cp_size, cfg_size, pp_size)
+        cfg_g = _cfg_replica_groups(tp_size, cp_size, cfg_size, pp_size)
         return tp_g, cp_g, cfg_g
 
     # _supports_physical_mesh gates this to validated platforms only (trn2 today).
@@ -204,11 +214,21 @@ def get_replica_groups(
         cfg_size = get_classifier_free_guidance_world_size()
     except AssertionError:
         cfg_size = 1
-    tp_groups, cp_groups, _ = mesh_tp_cp_cfg_groups(tp_size, cp_size, cfg_size)
+    tp_groups, cp_groups, _ = mesh_tp_cp_cfg_groups(
+        tp_size, cp_size, cfg_size, pipeline_parallel_world_size()
+    )
     return (
         tuple(tuple(g) for g in tp_groups),
         tuple(tuple(g) for g in cp_groups),
     )
+
+
+def pipeline_parallel_world_size() -> int:
+    """Return the pipeline-parallel world size, or 1 when the PP group is not built."""
+    try:
+        return get_pipeline_parallel_world_size()
+    except AssertionError:
+        return 1
 
 
 def get_cp_replica_groups(tp_size: int, cp_size: int) -> tuple[tuple[int, ...], ...]:
@@ -325,7 +345,7 @@ def _tp_contiguous_mesh_groups(
 
 
 def override_groups_with_physical_mesh(
-    tp_size: int, cp_size: int, cfg_size: int, backend: str | None = None
+    tp_size: int, cp_size: int, cfg_size: int, backend: str | None = None, pp_size: int = 1
 ) -> bool:
     """Re-create the TP / CP / CFG process groups using physical-mesh ranks.
 
@@ -340,7 +360,7 @@ def override_groups_with_physical_mesh(
     was applied; False if the physical mesh does not apply (caller keeps omni's
     arithmetic groups unchanged).
     """
-    if not _supports_physical_mesh(tp_size, cp_size, cfg_size):
+    if not _supports_physical_mesh(tp_size, cp_size, cfg_size, pp_size):
         return False
 
     import vllm.distributed.parallel_state as vllm_ps
@@ -411,6 +431,22 @@ def override_groups_with_physical_mesh(
     return True
 
 
+def _register(pg, groups: list[list[int]], strict: bool = False) -> None:
+    """Register ``groups`` as the full replica-group partition of the process group ``pg``.
+
+    Raises:
+        RuntimeError: ``pg`` has no ``group_name`` and ``strict`` is set; otherwise a warning is logged.
+    """
+    name = getattr(pg, "group_name", None)
+    if name is None:
+        if strict:
+            raise RuntimeError("the process group has no group_name to register")
+        logger.warning("Cannot register replica groups: process group has no group_name")
+        return
+    register_process_group_replica_groups(name, groups)
+    logger.debug("Registered replica groups for PG '%s' -> %s", name, groups)
+
+
 def register_replica_groups(tp_size: int, cp_size: int) -> None:
     """Register full replica-group partitions for the TP, CP, and CFG process groups.
 
@@ -449,19 +485,13 @@ def register_replica_groups(tp_size: int, cp_size: int) -> None:
     if tp_size <= 1 and cp_size <= 1 and cfg_size <= 1:
         return
 
-    def _register(pg, groups: list[list[int]]) -> None:
-        name = getattr(pg, "group_name", None)
-        if name is None:
-            logger.warning("Cannot register replica groups: process group has no group_name")
-            return
-        register_process_group_replica_groups(name, groups)
-        logger.debug("Registered replica groups for PG '%s' -> %s", name, groups)
-
     # Register the SAME partitions the groups were built with: physical-mesh
     # tp_contiguous on the Trn2 64-core 8x8 fabric, else arithmetic striding.
     # mesh_tp_cp_cfg_groups picks the right one, so the registry can't disagree with
     # the live groups (a mismatch re-introduces the "no_hier no_mesh" failure).
-    tp_groups, cp_groups, cfg_groups = mesh_tp_cp_cfg_groups(tp_size, cp_size, cfg_size)
+    tp_groups, cp_groups, cfg_groups = mesh_tp_cp_cfg_groups(
+        tp_size, cp_size, cfg_size, pipeline_parallel_world_size()
+    )
 
     if tp_size > 1:
         _register(get_tp_group().device_group, tp_groups)
@@ -472,6 +502,26 @@ def register_replica_groups(tp_size: int, cp_size: int) -> None:
 
     if cfg_size > 1:
         _register(get_cfg_group().device_group, cfg_groups)
+
+
+def register_world_group(world_size: int):
+    """Register the whole world in rank order as one replica group: a compile-time topology hint, the same partition on
+    every mesh layout, that creates no group and changes no collective or numerics.
+
+    Returns:
+        The world group's device group and this rank's position in it, the order its all-gathers concatenate in.
+
+    Raises:
+        ValueError: the world group does not have ``world_size`` ranks.
+        RuntimeError: the world device group has no ``group_name``.
+    """
+    import vllm_omni.diffusion.distributed.parallel_state as omni_ps
+
+    world = omni_ps.get_world_group()
+    if world.world_size != world_size:
+        raise ValueError(f"world group has {world.world_size} ranks, expected {world_size}")
+    _register(world.device_group, [list(range(world_size))], strict=True)
+    return world.device_group, world.rank_in_group
 
 
 def stamp_rank_tensors(device) -> list:
@@ -533,6 +583,11 @@ def initialize_parallel_groups(
     Returns:
         The stamped rank tensors (each group also holds its own).
     """
+    if (pipeline_parallel_size or 1) > 1 and (cfg_parallel_size or 1) > 1:
+        raise NotImplementedError(
+            "pipeline_parallel_size > 1 with cfg_parallel_size > 1 is not supported on Neuron. "
+            "Set cfg_parallel_size to 1; the PP stages then run both CFG branches."
+        )
     initialize_model_parallel(
         data_parallel_size=data_parallel_size,
         cfg_parallel_size=cfg_parallel_size,
@@ -544,6 +599,9 @@ def initialize_parallel_groups(
     )
     cp_size = sequence_parallel_size or ((ulysses_degree or 1) * (ring_degree or 1))
     override_groups_with_physical_mesh(
-        tp_size=tensor_parallel_size, cp_size=cp_size, cfg_size=cfg_parallel_size or 1
+        tp_size=tensor_parallel_size,
+        cp_size=cp_size,
+        cfg_size=cfg_parallel_size or 1,
+        pp_size=pipeline_parallel_size,
     )
     return stamp_rank_tensors(device)

@@ -10,8 +10,8 @@
   installed as in the [setup guide](../../docs/getting-started/setup-guide.md), which covers the
   image, driver, container and the Cosmos stub the install needs.
 - `/dev/shm` with room for the staged text encoder, about 17.8 GiB, on top of the setup guide's
-  `--shm-size=2g` (for example `--shm-size=20g`). A too-small `/dev/shm` fails the first request, not
-  startup, and a killed run leaves its copy behind; see the
+  `--shm-size=2g` (for example `--shm-size=20g`). A too-small `/dev/shm` fails the model load, and a
+  killed run leaves its copy behind; see the
   [model card](../../docs/models/hunyuanvideo-1-5.md#known-limitations).
 - A HunyuanVideo-1.5 checkpoint in the **diffusers layout**, in the local HF cache or a local
   directory; see [Checkpoint](#checkpoint). Nothing is downloaded at run time.

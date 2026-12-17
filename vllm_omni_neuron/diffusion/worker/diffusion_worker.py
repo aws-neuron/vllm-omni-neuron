@@ -162,7 +162,8 @@ class NeuronDiffusionWorker(DiffusionWorker, NeuronWorker):
         )
         self.vllm_config = vllm_config
 
-        native_compilation = envs.is_native_backend()
+        # A vLLM Neuron without is_native_backend() has only the native route.
+        native_compilation = getattr(envs, "is_native_backend", lambda: True)()
         lite_runtime = is_lite_runtime()
 
         if not envs.VLLM_NEURON_CPU_MODE:

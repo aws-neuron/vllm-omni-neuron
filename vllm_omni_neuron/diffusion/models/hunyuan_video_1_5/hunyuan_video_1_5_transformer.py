@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
@@ -59,6 +60,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni_neuron.diffusion.device import can_run_kernel
 from vllm_omni_neuron.diffusion.distributed.parallel_state import (
     get_cp_replica_groups,
+    get_tp_replica_groups,
     register_replica_groups,
 )
 from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5.compile_utils import (
@@ -67,18 +69,21 @@ from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5.compile_utils import (
     compile_options,
     raise_recompile_limit,
 )
-from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
 
 # Vendored in-tree rather than taken from the base image's nkilib attention_const_max, which has no
 # zero_keys argument: this model removes the padding keys from the softmax in-kernel. The name differs
 # from the attention_const_max.py beside it, a larger variant used by the shared CP attention and FLUX;
 # the nki_ prefix is avoided because .gitignore treats nki_* as compiler scratch.
-from vllm_omni_neuron.kernels.nkilib.experimental.attention.attention_const_max_hunyuan import (
+from vllm_omni_neuron.kernels.hunyuan_video_1_5.nkilib.experimental.attention.attention_const_max_hunyuan import (
     attention_const_max,
 )
-from vllm_omni_neuron.kernels.nkilib.experimental.attention.ring_attention_const_max_fwd_hunyuan import (
+from vllm_omni_neuron.kernels.hunyuan_video_1_5.nkilib.experimental.attention.ring_attention_const_max_fwd_hunyuan import (
     ring_attention_const_max_fwd,
 )
+from vllm_omni_neuron.kernels.hunyuan_video_1_5.nkilib.experimental.hunyuan_1_5.hunyuan_1_5_dit_post_attn import (
+    hunyuan_1_5_dit_post_attn,
+)
+from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
 from vllm_omni_neuron.lite_compat import is_lite_runtime, wrap_nki_kernel
 
 logger = logging.getLogger(__name__)
@@ -336,6 +341,9 @@ def _nki_output_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     return _launch_out_proj(x, weight)
 
 
+_launch_post_attention = _launcher(hunyuan_1_5_dit_post_attn)
+
+
 # ---------------------------------------------------------------------------
 # Ring attention
 # ---------------------------------------------------------------------------
@@ -411,7 +419,7 @@ _END_GRAPH_AFTER_RING = True
 def _end_ring_graph() -> None:
     """Off Lite, end the compiled graph after a ring attention kernel.
 
-    The post-attention TP all-reduces then compile into the next graph.
+    The post-attention path, with its TP all-reduces, then compiles into the next graph.
     """
     # Off Lite (torch-neuronx at -O1) the ring's permutes otherwise land in a NEFF function of their own,
     # and on trn2's 16-chip, one-rank-per-chip hybrid rings the runtime needs a collective before the
@@ -617,6 +625,9 @@ class RowLinear(nn.Module):
     Weight is stored as ``[in_per_rank, out_features]``. The bias is the full, unscaled checkpoint bias,
     added after the all-reduce, so it must not be loaded with ``tp_loaders.row_bias_loader``, which
     pre-scales the bias by ``1 / tp_size``.
+
+    At TP 4 the post-attention kernel takes this layer's weight and bias instead and adds
+    ``bias / tp_size`` on every rank before its own reduction.
     """
 
     def __init__(self, in_features: int, out_features: int, bias: bool = True):
@@ -713,13 +724,13 @@ class _RingAttention:
         num_text_padding_tokens=0,
         const_max_ring_inputs=None,
     ):
-        """Run joint attention over the local shard and return the projected ``(video, text)`` streams.
+        """Run joint attention over the local shard.
 
         Args:
             attn: the owning :class:`NeuronDualStreamAttention`.
             q, k, v: video-stream projections for this rank.
             text_q, text_k, text_v: text-stream projections.
-            video_len: video sequence length, where the joint output is split.
+            video_len: video sequence length.
             num_text_padding_tokens: padding slots of the text bucket across the whole text stream,
                 ``[B]`` or 0; their keys and values are already zero.
             const_max_ring_inputs: ``(qkv, rotary_emb, v_pad)``, what the const-max ring reads
@@ -727,7 +738,8 @@ class _RingAttention:
                 sin)`` or None, and v's trailing rows with this rank's pad rows zeroed, or None.
 
         Returns:
-            The projected ``(video, text)`` streams.
+            The unprojected joint output, ``[B, H, S, D]``: this rank's video tokens, then its text
+            tokens.
         """
         if not _check_kernel_eligible("hunyuan_ring_attention", q):
             raise RuntimeError(
@@ -765,7 +777,7 @@ class _RingAttention:
                 attn, q, text_q, text_k, text_v, num_zero_keys, const_max_ring_inputs
             )
             _end_ring_graph()
-            return attn._split_and_project(out, video_len)
+            return out
 
         # nkilib's online ring takes head-major shards aligned to 256 rows; the const-max ring takes any
         # length. With training=True (for the LSE), ring_attention_spmd_fwd requires a whole last query
@@ -783,8 +795,7 @@ class _RingAttention:
         _start_ring_graph()
         out, lse = self._attend_online(attn, q_joint, k_joint, v_joint)
         _end_ring_graph()
-        out = _divide_out_zero_keys(out[:, :, :seq_len], lse, seq_len, num_zero_keys)
-        return attn._split_and_project(out, video_len)
+        return _divide_out_zero_keys(out[:, :, :seq_len], lse, seq_len, num_zero_keys)
 
     def _attend_const_max(
         self, attn, q, text_q, text_k, text_v, num_zero_keys, const_max_ring_inputs
@@ -922,20 +933,20 @@ class _KvGatherAttention:
         num_text_padding_tokens=0,
         const_max_ring_inputs=None,
     ):
-        """Run joint attention for one block and return the projected ``(video, text)`` streams.
+        """Run joint attention for one block.
 
         Args:
             attn: the owning :class:`NeuronDualStreamAttention`.
             q, k, v: video-stream projections for this rank.
             text_q, text_k, text_v: text-stream projections (the whole, replicated text stream under
                 CP).
-            video_len: video sequence length, where the joint output is split.
+            video_len: unused (see :meth:`_RingAttention.attend`).
             num_text_padding_tokens: padding slots of the text bucket, ``[B]`` or 0; their keys and
                 values are already zero.
             const_max_ring_inputs: unused (see :meth:`_RingAttention.attend`).
 
         Returns:
-            The projected ``(video, text)`` streams.
+            The unprojected joint output, ``[B, H, S, D]``: the video tokens, then the text tokens.
         """
         if not _check_kernel_eligible("hunyuan_attention", q):
             raise RuntimeError(
@@ -946,11 +957,7 @@ class _KvGatherAttention:
             attn, q, k, v, text_q, text_k, text_v
         )
         out = self.joint_attention(attn, q, k, v, num_padding_keys + num_text_padding_tokens)
-        out = out[:, :, :q_unpadded_len]
-        video_4d, text_4d = out[:, :, :video_len], out[:, :, video_len:]
-        # Projected from the 4-D output: the output-projection kernel fuses the head-flatten.
-        video = attn._out_proj_4d(video_4d, attn.to_out_0)
-        return video, attn._out_proj_4d(text_4d, attn.to_add_out)
+        return out[:, :, :q_unpadded_len]
 
     def joint_attention(self, attn, q, k, v, num_zero_keys=0):
         """Attend over the joint sequence, dispatching to whichever kernel the block calibrated.
@@ -1207,7 +1214,7 @@ class NeuronDualStreamAttention(nn.Module):
         text_modulation: tuple,
         encoder_keep: torch.Tensor | None = None,
         video_keep: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """Run joint attention over both streams.
 
         Args:
@@ -1222,7 +1229,8 @@ class NeuronDualStreamAttention(nn.Module):
                 rows' values are zeroed (their keys already are). None keeps all.
 
         Returns:
-            The projected ``(video, text)`` streams.
+            The unprojected joint attention output, ``[B, H, S, D]``: the ``S_video`` video tokens, then
+            the ``S_text`` text tokens. The block's post-attention paths apply the output projections.
         """
         video_len = hidden_states.shape[1]
 
@@ -1297,19 +1305,6 @@ class NeuronDualStreamAttention(nn.Module):
         y = _nki_output_projection(attn4.transpose(-1, -2).contiguous(), proj.weight)
         return proj.reduce_and_bias(y)
 
-    def _split_and_project(self, out: torch.Tensor, video_len: int):
-        """Flatten heads, split the joint output at ``video_len``, and project each stream.
-
-        Args:
-            out: joint attention output, ``[B, H, S, D]``.
-            video_len: video sequence length, where the output splits into (video, text).
-
-        Returns:
-            The projected ``(video, text)`` streams.
-        """
-        out = out.transpose(1, 2).flatten(2)
-        return self.to_out_0(out[:, :video_len]), self.to_add_out(out[:, video_len:])
-
 
 def apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Apply interleaved rotary embedding to ``[B, H, S, D]``.
@@ -1346,8 +1341,218 @@ class LaggedAwait:
         self._pending = tensor
 
 
+#: The one TP degree the block runs the post-attention kernel at, the degree HunyuanVideo-1.5 ships and the
+#: kernel is validated at. Below it the kernel's resident weights exceed SBUF, which its own fit check refuses
+#: (and :class:`NeuronDualStreamAttention`'s fused-QKV width check rejects TP < 4 first); at any other degree
+#: the block runs :class:`_UnfusedPostAttention`.
+_POST_ATTENTION_KERNEL_TP = 4
+
+
+class _UnfusedPostAttention(nn.Module):
+    """One stream's post-attention path without the post-attention kernel, used at any TP but 4: the output
+    projection, gated residual, ``norm2`` + AdaLN and :class:`NeuronFeedForward`, with the same contract as
+    :class:`_FusedPostAttention`.
+    """
+
+    def __init__(
+        self,
+        attn: NeuronDualStreamAttention,
+        projection: RowLinear,
+        feed_forward: NeuronFeedForward,
+        norm: nn.LayerNorm,
+    ):
+        """Bind one stream's modules.
+
+        Args:
+            attn: the block's :class:`NeuronDualStreamAttention`, whose strategy selects the projection.
+            projection: the stream's attention output projection.
+            feed_forward: the stream's feed-forward network.
+            norm: the stream's affine-free ``norm2``.
+        """
+        super().__init__()
+        # Not registered as children, which would put every borrowed weight in state_dict() twice.
+        object.__setattr__(self, "attn", attn)
+        object.__setattr__(self, "projection", projection)
+        object.__setattr__(self, "feed_forward", feed_forward)
+        object.__setattr__(self, "norm", norm)
+        self._fallback_reason = (
+            f"tp_size={projection.tp_size} != {_POST_ATTENTION_KERNEL_TP} "
+            "(the kernel runs at that TP degree only)"
+        )
+
+    def prepare(self) -> None:
+        """No derived operands: this path reads the loaded weights directly."""
+
+    def forward(
+        self,
+        attention: torch.Tensor,
+        hidden_states: torch.Tensor,
+        modulation_parts: Sequence[torch.Tensor],
+    ) -> torch.Tensor:
+        """Run the post-attention path for this stream; arguments as in
+        :meth:`_FusedPostAttention.forward`."""
+        record_kernel_choice("hunyuan_post_attention", False, self._fallback_reason, by_design=True)
+        # The parts may be fp32 (from the AdaLN bank); this path takes them in the activation dtype.
+        activation_dtype = hidden_states.dtype
+        gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            part.to(activation_dtype) for part in modulation_parts[2:]
+        )
+        # The same output projection the attention strategy applied before the post-attention kernel.
+        if self.attn._use_ring:
+            # Ring attention: RowLinear on the head-flattened output.
+            attn_out = self.projection(attention.transpose(1, 2).flatten(2))
+        else:
+            # K/V all-gather: projected from the 4-D output; the output-projection kernel fuses the
+            # head-flatten.
+            attn_out = self.attn._out_proj_4d(attention, self.projection)
+
+        hidden_states = hidden_states + attn_out * gate_msa.unsqueeze(1)
+        ff_in = self.norm(hidden_states) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
+        return hidden_states + gate_mlp.unsqueeze(1) * self.feed_forward(ff_in)
+
+
+# An nn.Module so that ``.to()`` reaches the buffers ``prepare`` registers.
+class _FusedPostAttention(nn.Module):
+    """One stream's post-attention path on the fused NKI kernel, both TP all-reduces included::
+
+        x = x + gate_msa * projection(attention)
+        x = x + gate_mlp * feed_forward(norm2(x) * (1 + scale_mlp) + shift_mlp)
+
+    ``norm2`` is an affine-free LayerNorm. The projection and feed-forward weights stay owned by the block,
+    so this module adds no state-dict keys. Call :meth:`prepare` after loading the weights and before the
+    first ``forward``.
+    """
+
+    def __init__(
+        self,
+        projection: RowLinear,
+        feed_forward: NeuronFeedForward,
+        tp_replica_groups: tuple[tuple[int, ...], ...],
+        norm_eps: float,
+    ):
+        """Bind one stream's modules.
+
+        Args:
+            projection: the stream's attention output projection.
+            feed_forward: the stream's feed-forward network.
+            tp_replica_groups: every TP group in the world, for the kernel's own all-reduces.
+            norm_eps: epsilon of ``norm2``.
+
+        Raises:
+            RuntimeError: this rank's TP group is not one of ``tp_replica_groups``.
+        """
+        super().__init__()
+        live_group = sorted(get_tp_group().ranks)
+        if live_group not in [sorted(group) for group in tp_replica_groups]:
+            raise RuntimeError(
+                f"this rank's TP group {live_group} is not among the TP groups {tp_replica_groups}: the "
+                "post-attention kernel's all-reduces would span the wrong ranks"
+            )
+        # Not registered as children, which would put every borrowed weight in state_dict() twice.
+        object.__setattr__(self, "projection", projection)
+        object.__setattr__(self, "feed_forward", feed_forward)
+        self._tp_replica_groups = tp_replica_groups
+        self._norm_eps = norm_eps
+
+    @staticmethod
+    def _channel_column(vector: torch.Tensor) -> torch.Tensor:
+        """Return a per-channel vector in the kernel's column layout, in its own dtype.
+
+        Args:
+            vector: ``[X]`` or ``[1, X]``, ``X`` a multiple of 128.
+
+        Returns:
+            ``[128, X / 128]``, contiguous; element ``[p, j]`` is channel ``j * 128 + p``.
+        """
+        return vector.reshape(-1).view(-1, 128).t().contiguous()
+
+    @staticmethod
+    def _bias_row_per_rank(row_parallel: RowLinear) -> torch.Tensor:
+        """Return a row-parallel layer's bias as the kernel's ``[1, N]`` row, divided by TP size.
+
+        Args:
+            row_parallel: the layer owning the bias.
+
+        Returns:
+            ``[1, N]`` in the bias's dtype, on the host.
+        """
+        # Divided because the kernel adds it on every rank before its reduction sums the ranks. Exact for a
+        # power-of-two TP size.
+        return (row_parallel.bias.detach().cpu() / row_parallel.tp_size).unsqueeze(0)
+
+    def prepare(self) -> None:
+        """Derive the kernel's bias operands from the loaded weights."""
+        # Derived on the host and then copied, so that no eager op runs on the Neuron device (Lite has no
+        # eager device compute). Non-persistent: derived from the weights, so not checkpoint state.
+        device = self.projection.bias.device
+        fc1_bias = self.feed_forward.net_0_proj.bias.detach().cpu()
+        self.register_buffer(
+            "_fc1_bias_column", self._channel_column(fc1_bias).float().to(device), persistent=False
+        )
+        self.register_buffer(
+            "_projection_bias_row",
+            self._bias_row_per_rank(self.projection).to(device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_fc2_bias_row",
+            self._bias_row_per_rank(self.feed_forward.net_2).to(device),
+            persistent=False,
+        )
+
+    def forward(
+        self,
+        attention: torch.Tensor,
+        hidden_states: torch.Tensor,
+        modulation_parts: Sequence[torch.Tensor],
+    ) -> torch.Tensor:
+        """Run the post-attention path for this stream.
+
+        Args:
+            attention: this stream's unprojected attention output, ``[1, H, S, D]``.
+            hidden_states: this stream's block input, ``[1, S, N]``.
+            modulation_parts: this stream's six AdaLN parts in ``chunk(6)`` order, each ``[1, N]``, unrounded
+                (fp32 from the bank); parts 2 to 5 (gate_msa, shift_mlp, scale_mlp, gate_mlp) are used.
+
+        Returns:
+            The stream's block output, ``[1, S, N]``.
+
+        Raises:
+            RuntimeError: if the kernel cannot run (NKI kernels disabled, CPU mode, or a CPU tensor).
+        """
+        if not _check_kernel_eligible("hunyuan_post_attention", attention):
+            raise RuntimeError(
+                f"post-attention kernel cannot run: can_run_kernel is false (NKI kernels disabled, CPU "
+                f"mode, or a CPU tensor). {_KERNEL_REQUIRED_HINT}"
+            )
+        batch, heads, tokens, head_dim = attention.shape
+        assert batch == 1, f"the post-attention kernel takes batch size 1 only; got {batch}"
+        gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation_parts[2:]
+        # The kernel takes the gates in the activation dtype and shift/scale in fp32.
+        activation_dtype = hidden_states.dtype
+        out = _launch_post_attention(
+            # The kernel takes [heads * head_dim, S].
+            attention.transpose(-1, -2).contiguous().reshape(heads * head_dim, tokens),
+            self.projection.weight,
+            self._projection_bias_row,
+            gate_msa.to(activation_dtype),
+            hidden_states.squeeze(0),
+            self.feed_forward.net_0_proj.weight,
+            self.feed_forward.net_2.weight,
+            self._channel_column(shift_mlp.float()),
+            self._channel_column(scale_mlp.float()),  # raw: the kernel adds the 1
+            gate_mlp.to(activation_dtype),
+            # fp32 even if a later module-wide .to(dtype) cast the buffer; a no-op otherwise.
+            self._fc1_bias_column.float(),
+            self._fc2_bias_row,
+            self._tp_replica_groups,
+            self._norm_eps,
+        )
+        return out.unsqueeze(0)
+
+
 class NeuronDualStreamBlock(nn.Module):
-    """One dual-stream transformer block: joint attention plus a per-stream feed-forward."""
+    """One dual-stream transformer block: joint attention, then each stream's post-attention path."""
 
     def __init__(
         self,
@@ -1363,7 +1568,7 @@ class NeuronDualStreamBlock(nn.Module):
             heads: total attention heads.
             head_dim: per-head dimension.
             mlp_ratio: feed-forward expansion factor.
-            eps: norm epsilon.
+            eps: epsilon of the fused norm1 LayerNorm, the QK-RMSNorms and norm2.
             enable_ring_attention: ring attention whenever CP is active; ``False`` selects K/V all-gather.
         """
         super().__init__()
@@ -1375,10 +1580,32 @@ class NeuronDualStreamBlock(nn.Module):
         self.attn = NeuronDualStreamAttention(
             dim, heads, head_dim, eps, enable_ring_attention=enable_ring_attention
         )
-        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.ff = NeuronFeedForward(dim, mult=mlp_ratio)
-        self.norm2_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.ff_context = NeuronFeedForward(dim, mult=mlp_ratio)
+        if self.attn.tp_size == _POST_ATTENTION_KERNEL_TP:
+            # norm2 runs inside the kernel.
+            tp_replica_groups = get_tp_replica_groups(self.attn.tp_size, self.attn.cp_size)
+            self.post_attention_video = _FusedPostAttention(
+                self.attn.to_out_0, self.ff, tp_replica_groups, eps
+            )
+            self.post_attention_text = _FusedPostAttention(
+                self.attn.to_add_out, self.ff_context, tp_replica_groups, eps
+            )
+        else:
+            # Not the kernel's TP degree: norm2 and the feed-forward run outside a fused kernel.
+            self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
+            self.norm2_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
+            self.post_attention_video = _UnfusedPostAttention(
+                self.attn, self.attn.to_out_0, self.ff, self.norm2
+            )
+            self.post_attention_text = _UnfusedPostAttention(
+                self.attn, self.attn.to_add_out, self.ff_context, self.norm2_context
+            )
+
+    def prepare_post_attention(self) -> None:
+        """Derive both post-attention paths' operands from the loaded weights, before ``forward``."""
+        self.post_attention_video.prepare()
+        self.post_attention_text.prepare()
 
     def modulated_input(self, hidden_states: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
         """Return this block's video stream normed and AdaLN-modulated, ``[B, S_video, D]``, for TeaCache.
@@ -1430,38 +1657,36 @@ class NeuronDualStreamBlock(nn.Module):
             video_table, text_table, row = modulations
             modulations = (video_table.index_select(0, row), text_table.index_select(0, row))
         # AdaLN is split into its shift/scale/gate parts, so the attention can hand the modulation to the
-        # fused QKV kernel as a gamma/bias pair. The bank's fp32 parts are rounded once, here.
+        # fused QKV kernel as a gamma/bias pair. Each consumer rounds the parts it takes to the dtype it
+        # takes them in.
         activation_dtype = hidden_states.dtype
-        video_parts = [part.to(activation_dtype) for part in modulations[0].chunk(6, dim=1)]
-        text_parts = [part.to(activation_dtype) for part in modulations[1].chunk(6, dim=1)]
-        gate_msa, shift_mlp, scale_mlp, gate_mlp = video_parts[2:]
-        c_gate_msa, c_shift_mlp, c_scale_mlp, c_gate_mlp = text_parts[2:]
+        video_parts = modulations[0].chunk(6, dim=1)
+        text_parts = modulations[1].chunk(6, dim=1)
 
         # Unnormalised states: the fused QKV kernel applies the norm.
-        attn_out, ctx_attn_out = self.attn(
+        attention = self.attn(
             hidden_states,
             encoder_hidden_states,
             rotary_emb,
-            video_modulation=(1 + video_parts[1], video_parts[0]),
-            text_modulation=(1 + text_parts[1], text_parts[0]),
+            video_modulation=(
+                1 + video_parts[1].to(activation_dtype),
+                video_parts[0].to(activation_dtype),
+            ),
+            text_modulation=(
+                1 + text_parts[1].to(activation_dtype),
+                text_parts[0].to(activation_dtype),
+            ),
             encoder_keep=encoder_keep,
             video_keep=video_keep,
         )
 
-        hidden_states = hidden_states + attn_out * gate_msa.unsqueeze(1)
-        encoder_hidden_states = encoder_hidden_states + ctx_attn_out * c_gate_msa.unsqueeze(1)
-
-        ff_in = self.norm2(hidden_states) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
-        ff_ctx_in = (
-            self.norm2_context(encoder_hidden_states) * (1 + c_scale_mlp[:, None])
-            + c_shift_mlp[:, None]
+        video_len = hidden_states.shape[1]
+        return (
+            self.post_attention_video(attention[:, :, :video_len], hidden_states, video_parts),
+            self.post_attention_text(
+                attention[:, :, video_len:], encoder_hidden_states, text_parts
+            ),
         )
-
-        hidden_states = hidden_states + gate_mlp.unsqueeze(1) * self.ff(ff_in)
-        encoder_hidden_states = encoder_hidden_states + c_gate_mlp.unsqueeze(1) * self.ff_context(
-            ff_ctx_in
-        )
-        return hidden_states, encoder_hidden_states
 
 
 # ---------------------------------------------------------------------------
@@ -1679,12 +1904,22 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
     def _rope_tables_from_module(
         rope, in_channels, num_frames, height, width, device=None, dtype=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run a prebuilt RoPE module on a zero probe of the given latent geometry; return ``(cos, sin)``."""
+        """Run a prebuilt RoPE module on a zero probe of the given latent geometry; return ``(cos, sin)``.
+
+        Built on one intra-op thread. The first multi-threaded MKL VML call in a process (e.g.
+        torch's fp32 cos/sin on CPU) can run some threads' chunks with MKL's low-accuracy (EP) kernels,
+        about 1.5e-4 off, so the tables, and the model inputs, would differ from run to run.
+        """
         probe = torch.zeros(
             1, in_channels, num_frames, height, width, device=device or "cpu", dtype=torch.float32
         )
-        with torch.no_grad():
-            cos, sin = rope(probe)
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            with torch.no_grad():
+                cos, sin = rope(probe)
+        finally:
+            torch.set_num_threads(threads)
         if dtype is not None:
             cos, sin = cos.to(dtype), sin.to(dtype)
         return cos, sin
@@ -1851,7 +2086,7 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
         device: "torch.device | None" = None,
         strict: bool = True,
     ) -> None:
-        """Load this rank's TP shard of the DiT and calibrate its const-max attention.
+        """Load this rank's TP shard of the DiT, calibrate its attention and prepare its post-attention paths.
 
         Each tensor is cast to its parameter's dtype, so build the model in the target dtype.
 
@@ -1877,6 +2112,8 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
         # The bank holds projections of the previous weights.
         self._adaln_bank = None
         self.calibrate_const_max()
+        for block in self.transformer_blocks:
+            block.prepare_post_attention()
 
     #: Minimum rows of an AdaLN bank table. Tables are padded to a power of two at least this large, so the
     #: block graphs (which take whole tables) see one shape for any schedule up to this many steps.

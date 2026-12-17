@@ -18,6 +18,7 @@ stages:
         variant: gd  # base = repository root, else variants/<variant>
         text_encoder_path: Qwen/Qwen3-VL-4B-Instruct  # local directory or Hugging Face repository
         video_vae_path: black-forest-labs/flux-3-action-base  # directory or file holding video_vae.safetensors
+        action_world_tp: true  # action mode blocks of the mode-pair graphs over all 8 ranks (TP8)
         policy_server_config:
           image_resolution: [360, 640]
           n_external_cameras: 2

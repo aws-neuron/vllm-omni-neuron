@@ -275,9 +275,13 @@ class NeuronAutoencoderKLMiniMaxH3Audio(AutoencoderKLMiniMaxH3Audio):
         return self
 
     def _run(self, latents: torch.Tensor) -> torch.Tensor:
-        """Decode ``latents`` whole, through the compiled graphs, back to the host."""
+        """Decode ``latents`` whole, through the compiled graphs (eagerly when not compiled), back to
+        the host."""
         hidden_states = latents.to(self.dec_in_proj.weight.device)
         inflight = collections.deque()
+        stages, head = self._compiled_stages, self._compiled_head
+        if stages is None:
+            *stages, head = self.decoder_graphs
 
         def launch(graph, *args):
             out = graph(*args)
@@ -288,15 +292,15 @@ class NeuronAutoencoderKLMiniMaxH3Audio(AutoencoderKLMiniMaxH3Audio):
 
         # The graphs are instances of three classes, so Dynamo caches all of them, at every window
         # length, under three code objects; the AMP blocks' holds the most entries.
-        limit = len(self.decoder.resblocks) * len(self._window_lengths)
+        limit = len(self.decoder.resblocks) * len(self._window_lengths or (None,))
         with torch._dynamo.config.patch(**{_RECOMPILE_LIMIT_KEY: limit}):
-            for upsample, *blocks in self._compiled_stages:
+            for upsample, *blocks in stages:
                 hidden_states = launch(upsample, hidden_states)
                 total = None
                 for block in blocks:
                     total = launch(block, hidden_states, total)
                 hidden_states = total
-            hidden_states = launch(self._compiled_head, hidden_states)
+            hidden_states = launch(head, hidden_states)
         return hidden_states.cpu()
 
     def decode_window(self, latents: torch.Tensor, window: tuple[int, int, int]) -> torch.Tensor:
@@ -304,7 +308,7 @@ class NeuronAutoencoderKLMiniMaxH3Audio(AutoencoderKLMiniMaxH3Audio):
         compiled graphs and cut to its core."""
         start, core_start, core_end = window
         length = min(AUDIO_WINDOW, latents.shape[-1])
-        if length not in self._window_lengths:
+        if self._window_lengths is not None and length not in self._window_lengths:
             raise ValueError(
                 f"the audio VAE is compiled for windows of {list(self._window_lengths)} latents, "
                 f"not {length}"

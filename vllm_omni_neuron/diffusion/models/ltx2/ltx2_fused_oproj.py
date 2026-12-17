@@ -87,7 +87,7 @@ def output_projection_eligible(packed: PackedOutputProjection) -> bool:
 
 def _kernel() -> Any:
     from vllm_omni_neuron.diffusion.models.ltx2.ltx2_attention import SUPPORTED_LNC
-    from vllm_omni_neuron.kernels.nkilib_ltx2.core.output_projection.output_projection_cte import (
+    from vllm_omni_neuron.kernels.ltx2.nkilib_ltx2.core.output_projection.output_projection_cte import (
         output_projection_cte,
     )
     from vllm_omni_neuron.lite_compat import wrap_nki_kernel
@@ -113,7 +113,9 @@ def fused_output_projection(
         partial = fused_output_projection(out, packed, bias=bias, out_gate=gate)
         out = tensor_model_parallel_all_reduce(partial)
     """
-    from vllm_omni_neuron.kernels.nkilib_ltx2.core.utils.common_types import OProjAttentionLayout
+    from vllm_omni_neuron.kernels.ltx2.nkilib_ltx2.core.utils.common_types import (
+        OProjAttentionLayout,
+    )
 
     b, s, _ = attn_out.shape
     view = attn_out.contiguous().view(b, s, packed.num_heads, packed.d_head)

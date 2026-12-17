@@ -29,6 +29,8 @@ from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import (
     WanCrossAttention,
     WanSelfAttention,
     _install_qk_norm_gamma_loader,
+    _load_qkv_kernel,
+    _load_ring_kernel,
 )
 
 from .row_mx_loaders import (
@@ -134,6 +136,7 @@ def _project(
         norm_eps=norm_eps,
         replica_groups=replica_groups,
         output_layout=output_layout,
+        load_kernel=_load_qkv_kernel,
     )
     return projected[..., :sequence_length, :]
 
@@ -290,7 +293,7 @@ class WanSelfAttentionFP8(WanSelfAttention):
         _init_row_mx_output_projection(self, dim=dim, num_heads=num_heads, head_dim=head_dim)
 
     def forward(self, hidden_states: torch.Tensor, rotary_emb=None) -> torch.Tensor:
-        from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
+        from vllm_omni_neuron.kernels.wan2_2.nkilib.core.utils.common_types import (
             NormType,
             QKNormConfig,
         )
@@ -352,6 +355,7 @@ class WanSelfAttentionFP8(WanSelfAttention):
             self.cp_size,
             self.cp_group,
             self.cp_replica_groups,
+            load_kernel=_load_ring_kernel,
         )
         return _out_proj(self, attention)
 
@@ -428,7 +432,7 @@ class WanCrossAttentionFP8(WanCrossAttention):
         _install_qk_norm_gamma_loader(self, deinterleave=False, num_shards=1)
 
     def _project_query(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
+        from vllm_omni_neuron.kernels.wan2_2.nkilib.core.utils.common_types import (
             NormType,
             QKNormConfig,
             QKVOutputLayout,
@@ -459,7 +463,7 @@ class WanCrossAttentionFP8(WanCrossAttention):
         return query.transpose(0, 1)
 
     def project_kv(self, packed_encoder_hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
+        from vllm_omni_neuron.kernels.wan2_2.nkilib.core.utils.common_types import (
             NormType,
             QKNormConfig,
             QKVOutputLayout,

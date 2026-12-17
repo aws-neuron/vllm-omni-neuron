@@ -117,6 +117,7 @@ def adaln_modulate(
     round_gated_product: bool = False,
     fold_mul: bool = True,
     row_indices: torch.Tensor | None = None,
+    load_kernel,
 ):
     """Fused ``Quantize(Norm(residual + gate * hidden) * mul + add)`` with an unfused fallback.
 
@@ -140,6 +141,11 @@ def adaln_modulate(
     per-batch/shared layout as ``mul`` — may be ``None`` for a plain add). It returns
     ``(residual_out, modulated)``: ``residual_out`` is that bf16 sum (the block's carried residual,
     never quantized) and ``modulated`` is the normalized+(quantized) activation.
+
+    ``load_kernel`` returns the calling model's vendored ``adaln_quant`` module, through a static
+    import that only the kernel path calls. The kernel, its args class and the enums passed to it
+    all come from that one module, so the kernel's ``in`` / ``is`` checks on them hold. The
+    unfused fallback never calls it.
     """
     have_residual = residual is not None
     if row_indices is not None and any(
@@ -168,17 +174,10 @@ def adaln_modulate(
             round_gated_product=round_gated_product,
         )
 
-    from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
-        DtypeMode,
-        NormType,
-        QuantizationType,
-    )
-    from vllm_omni_neuron.kernels.nkilib.experimental.norm.adaln_quant import (
-        AdaLNQuantKernelArgs,
-        adaln_quant_kernel,
-    )
+    adaln = load_kernel()
+    DtypeMode, NormType, QuantizationType = adaln.DtypeMode, adaln.NormType, adaln.QuantizationType
 
-    kargs = AdaLNQuantKernelArgs(
+    kargs = adaln.AdaLNQuantKernelArgs(
         norm_type={
             "layer_norm": NormType.LAYER_NORM,
             "rms_norm": NormType.RMS_NORM,
@@ -192,7 +191,7 @@ def adaln_modulate(
     )
     from vllm_omni_neuron.lite_compat import wrap_nki_kernel
 
-    launch = wrap_nki_kernel(adaln_quant_kernel, supported_lnc=(1, 2))
+    launch = wrap_nki_kernel(adaln.adaln_quant_kernel, supported_lnc=(1, 2))
     dtype_mode = DtypeMode.OCP if ocp else DtypeMode.NON_OCP
 
     hidden_3d = hidden.unsqueeze(0) if hidden.dim() == 2 else hidden

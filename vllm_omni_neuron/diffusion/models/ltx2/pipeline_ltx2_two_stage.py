@@ -197,6 +197,16 @@ class NeuronLTX2TwoStagePipeline(NeuronLTX2Pipeline):
         )
         self._refine_loaded = True
 
+    def load_weights(self, weights: Any = None) -> None:
+        """Load the base components. On a CPU device, also make and load the refine DiT.
+
+        The model runner moves no pipeline to a CPU device, so ``to`` does not make it there.
+        """
+        super().load_weights(weights)
+        if self.device.type == "cpu" and self.refine_transformer is None:
+            self.refine_transformer = self._build_refine_transformer()
+            self._load_refine_weights()
+
     def to(self, *args: Any, **kwargs: Any):
         """Move the components as the base class does, then make and move the refine DiT.
 

@@ -8,11 +8,14 @@ from collections.abc import Callable
 
 import torch
 from vllm.config import LoadConfig
+from vllm_neuron import envs
 from vllm_omni.diffusion.cache.selector import get_cache_backend
+from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
+from vllm_omni_neuron.diffusion.precompile import precompile_cases, precompile_requests
 from vllm_omni_neuron.diffusion.worker import compile_cache
 from vllm_omni_neuron.lite_compat import is_lite_runtime
 
@@ -75,6 +78,11 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
     ) -> None:
         if load_format == "dummy":
             return
+        if envs.VLLM_NEURON_CPU_COMPILE and self.od_config.enforce_eager:
+            # Eager mode compiles no graph, so CPU compile would pass with nothing compiled.
+            raise ValueError(
+                "CPU compile mode (VLLM_NEURON_CPU_COMPILE=1) needs enforce_eager off."
+            )
 
         load_config = LoadConfig()
         # The loader takes od_config in its constructor.
@@ -97,15 +105,14 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
         logger.info("NeuronDiffusionModelRunner: model loaded to CPU.")
         self._check_runner_supports_pipeline()
 
-        if is_lite_runtime() and self.device.type != "cpu":
-            vae = getattr(self.pipeline, "vae", None)
-            prepare_nki_conv_dispatch = getattr(vae, "prepare_nki_conv_dispatch", None)
-            if callable(prepare_nki_conv_dispatch):
-                n_packed = prepare_nki_conv_dispatch(self.device)
-                logger.info(
-                    "NeuronDiffusionModelRunner: packed %d NKI conv filter(s) before device transfer.",
-                    n_packed,
-                )
+        vae = getattr(self.pipeline, "vae", None)
+        prepare_nki_conv_dispatch = getattr(vae, "prepare_nki_conv_dispatch", None)
+        if callable(prepare_nki_conv_dispatch):
+            n_packed = prepare_nki_conv_dispatch(self.device)
+            logger.info(
+                "NeuronDiffusionModelRunner: packed %d NKI conv filter(s) before device transfer.",
+                n_packed,
+            )
 
         if self.device.type != "cpu":
             self.pipeline.to(self.device)
@@ -141,7 +148,6 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
             # Before the first torch.compile, as vllm-neuron's NeuronWorker does.
             compile_cache.configure_torchinductor_cache_dir(self.od_config)
             from vllm import envs as vllm_envs
-            from vllm_neuron import envs
             from vllm_neuron.envs import get_compile_backend_name
 
             compile_options = {}
@@ -179,6 +185,68 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
         self._interaction_coordinator = InteractionCoordinator.build(self.pipeline, self.od_config)
         if hasattr(self.pipeline, "_interaction_coordinator"):
             self.pipeline._interaction_coordinator = self._interaction_coordinator
+
+        if envs.VLLM_NEURON_CPU_COMPILE:
+            self._precompile()
+            self._cpu_compile_done = True
+
+    def _refuse_after_cpu_compile(self, request_ids: list[str | None]) -> None:
+        """Raise for a request that arrives after CPU compile, other than upstream's warmup."""
+        if not getattr(self, "_cpu_compile_done", False):
+            return
+        # Lazy: the CPU unit tests may stub vllm_neuron.
+        from vllm_neuron.exceptions import CPUCompilationComplete
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+        if not all(OmniDiffusionRequest.is_dummy_run_request_id(rid) for rid in request_ids):
+            raise CPUCompilationComplete(
+                "CPU compile mode compiled the graphs at load and runs no request."
+            )
+
+    def execute_model(self, req, *args, **kwargs) -> DiffusionOutput:
+        self._refuse_after_cpu_compile([getattr(req, "request_id", None)])
+        return super().execute_model(req, *args, **kwargs)
+
+    def execute_model_batch(self, scheduler_output, *args, **kwargs):
+        self._refuse_after_cpu_compile(
+            [new.request_id for new in scheduler_output.scheduled_new_reqs]
+        )
+        return super().execute_model_batch(scheduler_output, *args, **kwargs)
+
+    def execute_stepwise(self, scheduler_output, *args, **kwargs):
+        self._refuse_after_cpu_compile(
+            [new.request_id for new in scheduler_output.scheduled_new_reqs]
+        )
+        return super().execute_stepwise(scheduler_output, *args, **kwargs)
+
+    def _precompile(self) -> None:
+        """Compile the graphs of each case in ``additional_config["precompile_cases"]``."""
+        additional_config = getattr(self.od_config, "additional_config", None) or {}
+        precompile_requests(
+            self.pipeline,
+            precompile_cases(additional_config),
+            self.execute_model,
+            self._execute_precompile_batch,
+        )
+
+    def _execute_precompile_batch(self, requests: list) -> list[DiffusionOutput]:
+        """Run ``requests`` as one batch, as the scheduler does with ``max_num_seqs`` above 1."""
+        from vllm_omni.diffusion.sched.interface import (
+            CachedRequestData,
+            DiffusionSchedulerOutput,
+            NewRequestData,
+        )
+
+        scheduler_output = DiffusionSchedulerOutput(
+            step_id=0,
+            scheduled_new_reqs=[NewRequestData(request_id=r.request_id, req=r) for r in requests],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            finished_req_ids=set(),
+            num_running_reqs=len(requests),
+            num_waiting_reqs=0,
+        )
+        output = super().execute_model_batch(scheduler_output, self.od_config)
+        return [runner_output.result for runner_output in output.runner_outputs]
 
     def _check_runner_supports_pipeline(self) -> None:
         """Refuse an AR-Diffusion pipeline (upstream's ``SupportsARDiffusionPipeline``) on a

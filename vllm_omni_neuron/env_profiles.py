@@ -84,12 +84,20 @@ LTX2_RING_FP8_ENV = "LTX2_SP_RING_FP8"
 
 #: The ring schedule of the vendored ``attention_ltx2`` kernel. The kernel reads these
 #: variables once, at import, and the kernel defaults turn the schedule off. The schedule runs
-#: one exp over two K/V tiles (``LTX2_CM_WEXP=2``). Each ring hop starts after the K/V loads of
-#: the last head chunk (``LTX2_SP_HOP_AFTER=4``, ``LTX2_SP_HOP_DEP=1``). On trn2 the step is
-#: faster, and the mp4 bytes do not change. The writes are deferred, so a value from the user
-#: wins.
+#: one exp over two K/V tiles (``LTX2_CM_WEXP=2``). Each one-channel ring hop starts after the
+#: K/V loads of the last head chunk (``LTX2_SP_HOP_AFTER=4``, ``LTX2_SP_HOP_DEP=1``). On trn2 the
+#: step is faster, and the mp4 bytes do not change. A two-channel hop (the trn3 default) goes out
+#: as point-to-point permutes (``LTX2_SP_RING_P2P=1``). With libnrt 2.36.38 and later, the
+#: implicit permute of a large hop hangs the trn3 1920x1088 fp8 DiT. The output does not change.
+#: A point-to-point hop always starts at the top of the step, because it takes longer.
+#: The writes are deferred, so a value from the user wins.
 LTX2_KERNEL_RING_SCHEDULE = EnvWrites(
-    setdefault={"LTX2_CM_WEXP": "2", "LTX2_SP_HOP_AFTER": "4", "LTX2_SP_HOP_DEP": "1"}
+    setdefault={
+        "LTX2_CM_WEXP": "2",
+        "LTX2_SP_HOP_AFTER": "4",
+        "LTX2_SP_HOP_DEP": "1",
+        "LTX2_SP_RING_P2P": "1",
+    }
 )
 
 
@@ -174,12 +182,7 @@ WAN22_T2V = Wan22EnvProfile()
 WAN22_I2V = Wan22EnvProfile()
 FLUX1_DEV = Wan22EnvProfile(
     VLLM_NEURON_COMPILATION_TIMEOUT="3600",
-    extra=EnvWrites(
-        setdefault={
-            "TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT": "14400",
-            "TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE": "1",
-        }
-    ),
+    extra=EnvWrites(setdefault={"TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT": "14400"}),
 )
 
 #: LTX-2 uses the same Neuron settings as Wan2.2: the same compiler flags and the same
@@ -210,6 +213,10 @@ PLATFORM_DEFAULTS = EnvWrites(
     }
 )
 
+# Written at platform activation under VLLM_NEURON_CPU_COMPILE. Forced: CPU compile has no
+# device, so without Lite's compile-only mode the first Neuron tensor would start the runtime.
+CPU_COMPILE_DEFAULTS = EnvWrites(assign={"NEURON_LIBTORCH_COMPILE_ONLY": "1"})
+
 # HunyuanVideo-1.5: the profile's default scratchpad, LNC, backend, cache-lock, compilation-timeout,
 # no-graph-level-fallback and sleep-when-idle settings. The collective tunings (RDH channel buffer, CC DMA
 # packet size) and compile-artifact settings are not applied. NEURON_CC_FLAGS is not written (None): every
@@ -227,16 +234,23 @@ HUNYUAN15_T2V = Wan22EnvProfile(
 
 
 # LingBot-World-V2 serving (examples/lingbot_world/): every component at LNC 1 (DiT TP8 x CP8 on
-# 64 physical cores, the role workers on their own cores). A cold load compiles the 2 x 8 VAE /
-# encoder world for ~1 h, so the compile and NEFF-lock budgets are FLUX1_DEV's 14400 s. The Wan
-# runtime debug buffers (intra-RDH channel buffer, CC DMA packet size) stay at the runtime
-# defaults: the pipeline was validated that way.
+# 64 physical cores; disaggregated serving's role workers on their own cores, or monolithic
+# serving's ENCODE / DECODE on the DiT's). A cold
+# load compiles the 2 x 8 VAE / encoder world for ~1 h, so the compile and NEFF-lock budgets are
+# FLUX1_DEV's 14400 s. The Wan runtime debug buffers (intra-RDH channel buffer, CC DMA packet
+# size) stay at the runtime defaults: the pipeline was validated that way.
 # HBM at LNC 1: a logical core (one physical core) has 12 GiB, half of a 24 GiB HBM stack; a DiT
 # rank holds 5.06 GiB of weights and one session's KV state (26 one-frame blocks and its state,
 # 4.05 GiB), and 11.3 GiB after the warm-up. The LingBot executor applies the profile, without its
 # compile-artifact diagnostics, as defaults only (lingbot_world_defaults): a served stage keeps
 # the caller's values.
+# The profile writes neither NEURON_SCRATCHPAD_PAGE_SIZE nor NEURON_CC_FLAGS: every LingBot graph
+# passes its own compiler flags (DIT_COMPILER_ARGS and TEXT_COMPILER_ARGS at -O1, VAE_COMPILER_ARGS
+# at the compiler's default level) without --hbm-scratchpad-page-size, so the compiler and the runtime use the
+# default scratchpad page (512 MiB), which fits every LingBot graph's scratch.
 LINGBOT_WORLD = Wan22EnvProfile(
+    NEURON_SCRATCHPAD_PAGE_SIZE=None,
+    NEURON_CC_FLAGS=None,
     NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=None,
     NEURON_RT_DBG_CC_DMA_PACKET_SIZE=None,
     NEURON_LOGICAL_NC_CONFIG="1",

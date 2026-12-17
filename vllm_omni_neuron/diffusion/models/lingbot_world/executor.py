@@ -7,7 +7,9 @@ role-worker world (:class:`.role_workers.RoleWorkerProcesses`) before the DiT wo
 DiT rank 0 the world's queues on ``od_config``. Upstream's worker monitor and shutdown cover the
 role workers with the DiT workers: a dead role worker fails the executor. While the DiT workers
 start (before that monitor runs), the executor reports a role worker's exit to DiT rank 0, which
-is waiting for the role workers to be ready.
+is waiting for the role workers to be ready. When ``lingbot_aux.roles`` lists the DiT's own devices
+(monolithic serving, :func:`.role_workers.monolithic_grid`) there are no role workers: ENCODE /
+DECODE run in the pipeline on the DiT workers and the executor is upstream's.
 """
 
 # TODO: drop this executor (upstream's default) once ENCODE / DECODE move to separate engine
@@ -28,7 +30,7 @@ from vllm_omni_neuron import env_profiles
 from vllm_omni_neuron.diffusion.models.lingbot_world.role_workers import (
     ROLE_CHANNELS_ATTR,
     RoleWorkerProcesses,
-    role_world,
+    serving_placement,
 )
 
 logger = init_logger(__name__)
@@ -123,24 +125,34 @@ class LingBotWorldExecutor(MultiprocDiffusionExecutor):
     """:class:`MultiprocDiffusionExecutor` that starts LingBot-World's role workers first."""
 
     def _launch_workers(self, broadcast_handle, wake_events):
-        from vllm_neuron import envs
-
         od_config = self.od_config
         # The serving defaults (LNC 1, the compiler settings and budgets),
         # before any worker starts; a caller's own values win.
         env_profiles.apply(env_profiles.lingbot_world_defaults())
-        if envs.VLLM_NEURON_CPU_MODE:
-            # The pipeline does not use role workers in CPU mode.
-            return super()._launch_workers(broadcast_handle, wake_events)
+        from vllm_omni.diffusion.models.utils import _load_json
+
         from vllm_omni_neuron.diffusion.models.lingbot_world.pipeline_lingbot_world import (
             LingBotNeuronConfig,
         )
 
         config = LingBotNeuronConfig.from_model_config(dict(od_config.model_config or {}))
-        world = role_world(
-            config.aux,
-            geometry={"ar_diffusion_height": config.height, "ar_diffusion_width": config.width},
+        model = od_config.model
+        try:
+            vae_config = _load_json(model, "vae/config.json", local_files_only=os.path.isdir(model))
+        except FileNotFoundError:
+            raise ValueError(
+                f"{model}: the checkpoint's vae/config.json is required for the LingBot "
+                "placement check"
+            ) from None
+        geometry = config.placement_geometry(vae_config)
+        grid, world = serving_placement(
+            config.aux, geometry=geometry, world_size=int(od_config.parallel_config.world_size)
         )
+        if grid is not None:
+            # The roles on the DiT's own devices (monolithic serving): ENCODE / DECODE run in
+            # the pipeline on the DiT workers.
+            logger.info("LingBot ENCODE / DECODE run in the DiT's %d ranks", world.world_size)
+            return super()._launch_workers(broadcast_handle, wake_events)
         _check_placement(world, _instance_logical_cores())
         roles = RoleWorkerProcesses(world, _model_dir(od_config.model))
         logger.info("LingBot role workers starting on cores %s", list(world.cores))

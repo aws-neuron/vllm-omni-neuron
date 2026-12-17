@@ -55,6 +55,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v import (
 )
 
 from vllm_omni_neuron.diffusion.distributed.cfg_parallel import NeuronCFGParallelMixin
+from vllm_omni_neuron.diffusion.host_valued import HostValued
 from vllm_omni_neuron.diffusion.models.wan2_2.pipeline_wan2_2 import NeuronWanPipeline
 from vllm_omni_neuron.lite_compat import is_lite_runtime
 
@@ -104,6 +105,7 @@ class NeuronWanI2VPipeline(NeuronCFGParallelMixin, Wan22I2VPipeline):
     _clear_cross_attention_kv_cache = NeuronWanPipeline._clear_cross_attention_kv_cache
     _cross_attention_kv_entry_for = NeuronWanPipeline._cross_attention_kv_entry_for
     _store_cross_attention_kv = NeuronWanPipeline._store_cross_attention_kv
+    _cross_attention_kv_cache_capacity = NeuronWanPipeline._cross_attention_kv_cache_capacity
     _predict_noise_and_generate_cross_attention_kv = (
         NeuronWanPipeline._predict_noise_and_generate_cross_attention_kv
     )
@@ -112,7 +114,15 @@ class NeuronWanI2VPipeline(NeuronCFGParallelMixin, Wan22I2VPipeline):
     compile = NeuronWanPipeline.compile
     load_weights = NeuronWanPipeline.load_weights
     _write_perf_metrics_file = NeuronWanPipeline._write_perf_metrics_file
+    _host_timesteps = NeuronWanPipeline._host_timesteps
+    precompile_needs_image = True
+    supports_cpu_compile = True
     _build_t2v_perf_metrics = staticmethod(NeuronWanPipeline._build_perf_metrics)
+
+    def diffuse(self, latents, timesteps, *args, **kwargs):
+        """Run upstream's loop with timesteps whose host reads use the scheduler's host copy."""
+        timesteps = HostValued.wrap(timesteps, self._host_timesteps(timesteps))
+        return Wan22I2VPipeline.diffuse(self, latents, timesteps, *args, **kwargs)
 
     @staticmethod
     def _build_perf_metrics(*, vae_encode_seconds: float | None = None, **kwargs) -> dict:

@@ -63,6 +63,7 @@ def row_mx_qkv_proj(
     norm_eps: float = 1e-6,
     replica_groups=None,
     output_layout=None,
+    load_kernel,
 ) -> torch.Tensor:
     """Run QKV CTE with packed activations and ``[H//4, I, 4]`` weights.
 
@@ -75,6 +76,10 @@ def row_mx_qkv_proj(
       applied per channel; ``replica_groups`` drives the in-kernel cross-TP all_reduce so the RMS
       is global across heads on all ranks.
     - ``fused_rope`` + ``cos_cache``/``sin_cache``: rotate-half RoPE applied to Q/K after the norm.
+
+    ``load_kernel`` returns the calling model's vendored ``qkv_shim`` module. The shim and the
+    ``QKVOutputLayout`` default both come from that copy. Build ``qk_norm_pre_rope`` and
+    ``output_layout`` from the same copy, because the kernel compares its enums with ``is``.
     """
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
@@ -82,15 +87,14 @@ def row_mx_qkv_proj(
     # QKNormConfig is built INSIDE the jitted shim from flat scalar args, so no config object
     # crosses the wrap_nki/dynamo boundary (dynamo can't proxy the mutable QKNormConfig dataclass).
     # Mirrors vllm_neuron.functional.attention.qkv._torch_compatible_qkv_kernel.
-    from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import QKVOutputLayout
-    from vllm_omni_neuron.kernels.qkv_shim import torch_compatible_row_mx_qkv
+    shim = load_kernel()
 
     # Decompose the QKNormConfig into flat scalar args on the host side (before wrap_nki).
     q_norm = qk_norm_pre_rope.q_norm if qk_norm_pre_rope is not None else None
     k_norm = qk_norm_pre_rope.k_norm if qk_norm_pre_rope is not None else None
     eps = qk_norm_pre_rope.eps if qk_norm_pre_rope is not None else norm_eps
 
-    return wrap_nki(torch_compatible_row_mx_qkv)[LNC](
+    return wrap_nki(shim.torch_compatible_row_mx_qkv)[LNC](
         hidden=packed_hidden,
         qkv_weights=weight,
         qkv_w_scale=weight_scales,
@@ -98,7 +102,7 @@ def row_mx_qkv_proj(
         d_head=head_dim,
         num_q_heads=num_heads,
         num_kv_heads=num_kv_heads,
-        output_layout=output_layout if output_layout is not None else QKVOutputLayout.BSD,
+        output_layout=output_layout if output_layout is not None else shim.QKVOutputLayout.BSD,
         fused_rope=fused_rope,
         cos_cache=cos_cache,
         sin_cache=sin_cache,
@@ -150,8 +154,8 @@ def row_mx_mlp(
     """Run Wan's gate-less GELU MLP through the nkilib ROW_MX CTE kernel."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-    from vllm_omni_neuron.kernels.nkilib.core.mlp.mlp import mlp as nkilib_mlp
-    from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
+    from vllm_omni_neuron.kernels.wan2_2.nkilib.core.mlp.mlp import mlp as nkilib_mlp
+    from vllm_omni_neuron.kernels.wan2_2.nkilib.core.utils.common_types import (
         ActFnType,
         DtypeMode,
         MLPGateUpWeightLayout,

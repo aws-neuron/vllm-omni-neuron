@@ -19,6 +19,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
+    get_sp_group,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
@@ -29,6 +30,7 @@ from vllm_omni_neuron.diffusion.models.flux.flux_transformer import (
 from vllm_omni_neuron.diffusion.models.flux3_action import processing
 from vllm_omni_neuron.diffusion.models.flux3_action.flux3_transformer import (
     STREAMS,
+    Flux3DiTConfig,
     JointLayout,
     NeuronFlux3ActionTransformer,
 )
@@ -44,7 +46,10 @@ from vllm_omni_neuron.diffusion.models.flux3_action.text_encoder import (
     TEXT_PAD_MULTIPLE,
     NeuronFlux3TextEncoder,
 )
-from vllm_omni_neuron.diffusion.models.flux3_action.video_vae import NeuronFlux3VideoVAEEncoder
+from vllm_omni_neuron.diffusion.models.flux3_action.video_vae import (
+    NeuronFlux3VideoVAEEncoder,
+    VideoVAEConfig,
+)
 from vllm_omni_neuron.lite_compat import register_process_group_replica_groups
 
 CORES_PER_CHIP = 4
@@ -107,6 +112,18 @@ def _chip_pair_group():
     return mine
 
 
+def first_step_split(use_cfg: bool, world: int, tp_size: int, sp_size: int, cfg_size: int) -> bool:
+    """Whether the first step splits over the two chips: no guidance and exactly TP4 x CP2 on 8 ranks,
+    so each chip holds one CP rank and its TP group."""
+    return (
+        not use_cfg
+        and cfg_size == 1
+        and world == 2 * CORES_PER_CHIP
+        and tp_size == CORES_PER_CHIP
+        and sp_size == 2
+    )
+
+
 def _cfg_world() -> tuple[int, int]:
     """``(cfg_size, cfg_rank)``; 1 and 0 when no CFG group exists."""
     try:
@@ -147,7 +164,9 @@ class TextPass(NamedTuple):
 
 class NeuronFlux3ActionPipeline(nn.Module):
     """FLUX.3 Action on one TP group: VAE tensor-parallel within each chip, TP text encoder and DiT;
-    ``model_config.variant`` picks ``variants/<variant>``, whose config sets the sampler."""
+    ``model_config.variant`` picks ``variants/<variant>``, whose config sets the sampler. On two chips
+    under CP without guidance, chip 0 runs the VAE and video_cond while chip 1 runs the first step's
+    video, action and action_cond mode chains, and one CP all-gather hands each chip its streams."""
 
     dummy_run_num_frames = 1
 
@@ -179,11 +198,26 @@ class NeuronFlux3ActionPipeline(nn.Module):
             dtype,
             tp_group=get_tp_group().device_group,
         )
-        self.vae = NeuronFlux3VideoVAEEncoder(
-            dtype, tp_group=_chip_tp_group(), split_group=_chip_pair_group()
-        )
-        self.transformer = NeuronFlux3ActionTransformer()
         self.cfg_size, self.cfg_rank = _cfg_world()
+        sp = get_sp_group()
+        self.first_step_split = first_step_split(
+            self.use_cfg,
+            dist.get_world_size(),
+            get_tp_group().world_size,
+            sp.world_size,
+            self.cfg_size,
+        )
+        self.chip = sp.rank_in_group if self.first_step_split else 0
+        self.vae = NeuronFlux3VideoVAEEncoder(
+            dtype,
+            tp_group=_chip_tp_group(),
+            split_group=None if self.first_step_split else _chip_pair_group(),
+            config=VideoVAEConfig.from_file(self.vae_path),
+        )
+        self.transformer = NeuronFlux3ActionTransformer(
+            Flux3DiTConfig.from_checkpoint(self.policy_dir),
+            action_world_tp=bool(model_config.get("action_world_tp", False)),
+        )
         if self.cfg_size > 2:
             raise ValueError(
                 f"cfg_parallel_size {self.cfg_size} > 2: there are two guidance passes"
@@ -238,7 +272,10 @@ class NeuronFlux3ActionPipeline(nn.Module):
             self._coefficients = [
                 _to_device(c, dit.device) for c in unipc_coefficients(self.num_steps, self.shift)
             ]
-        video_cond = dit._track(self.vae.encode_views(*(torch.from_numpy(view) for view in views)))
+        chip = self.chip
+        if not self.first_step_split or chip == 0:
+            views = [torch.from_numpy(view) for view in views]
+            video_cond = dit._track(self.vae.encode_views(*views))
         noise = {k: v.to(dit.device) for k, v in processing.initial_noise(seed).items()}
         action_cond = processing.state_tokens(state).to(dtype).to(dit.device)
         prep_seconds = time.perf_counter() - t_start
@@ -253,16 +290,31 @@ class NeuronFlux3ActionPipeline(nn.Module):
         else:
             passes = [self.text_pass("")] if self.use_cfg else []
             passes.append(self.text_pass(prompt))
-        video_cond, action_cond = dit.prepare_observation(
-            video_cond, action_cond, passes[-1].layout
-        )
+        first = None
+        if self.first_step_split:
+            cond = passes[-1]
+            if chip == 0:
+                payload, mine = dit.first_video_cond(video_cond, cond.layout)
+            else:
+                payload, mine = dit.first_streams(
+                    noise["video"], noise["action"], action_cond, cond.steps[0], cond.layout
+                )
+            video, video_cond, action, action_cond = dit.exchange(payload, mine, chip, cond.layout)
+            first = (video, action)
+        else:
+            video_cond, action_cond = dit.prepare_observation(
+                video_cond, action_cond, passes[-1].layout
+            )
         scales = (self.guidance["video"], self.guidance["action"])
 
         def velocity(samples, step):
             cond = passes[-1]
-            video, action = dit.predict_streams(
-                samples["video"], samples["action"], cond.steps[step], cond.layout
-            )
+            if step == 0 and first is not None:
+                video, action = first
+            else:
+                video, action = dit.predict_streams(
+                    samples["video"], samples["action"], cond.steps[step], cond.layout
+                )
             outs = [
                 dit.predict_joint(
                     p.txt, video, video_cond, action, action_cond, p.steps[step], p.layout

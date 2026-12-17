@@ -117,13 +117,14 @@ def _wan_nki_mlp(
     up_bias: torch.Tensor,
     down_bias: torch.Tensor,
 ) -> torch.Tensor:
-    return _wan_mlp_launch(
+    output = _wan_mlp_launch(
         hidden,
         up_weight,
         down_weight,
         up_bias,
         down_bias,
     )
+    return output[0] if isinstance(output, tuple) else output
 
 
 # nkilib MLP kernel constraints, mirrored from

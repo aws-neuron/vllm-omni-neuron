@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Load-on-encode / offload-after loader for the TP-sharded Qwen2.5-VL text encoder."""
+"""Loader for the TP-sharded Qwen2.5-VL text encoder. The vocabulary table stays on the host."""
 
 from __future__ import annotations
 
@@ -26,8 +26,35 @@ from .qwen_tp import (
 )
 
 
+class HostEmbedding(nn.Module):
+    """Token-embedding lookup from a host-resident table; only the looked-up rows reach the device.
+
+    Args:
+        weight: ``[vocab, hidden]`` embedding table on the host.
+    """
+
+    def __init__(self, weight: torch.Tensor):
+        super().__init__()
+        # A plain attribute, not a parameter or buffer, so module.to(device) / .to("meta") leave the
+        # table on the host.
+        self.table = weight
+
+    # Off Lite, ``compile_text_encoders`` compiles the whole encoder from its token ids; this host
+    # lookup must stay out of that graph.
+    @torch.compiler.disable
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Return the rows of ``input_ids`` on ``input_ids``' device."""
+        # numpy, not torch: with every rank gathering at once it is faster than torch's gather, and it
+        # stays single-threaded whatever torch's intra-op thread count is. Indexing an int16 view keeps
+        # the lookup independent of the table's dtype (numpy has no bf16). Off Lite, upstream passes
+        # device ids, hence the .cpu().
+        table = self.table.view(torch.int16).numpy()
+        rows = torch.from_numpy(table[input_ids.cpu().numpy()]).view(self.table.dtype)
+        return rows.to(input_ids.device)
+
+
 class QwenTextEncoderLoader(SharedMemoryModelLoader):
-    """Stages the padded-Q checkpoint in /dev/shm once and loads this rank's shard per encode."""
+    """Stages the padded-Q checkpoint in /dev/shm once and loads this rank's shard from it."""
 
     def __init__(
         self,
@@ -94,7 +121,11 @@ class QwenTextEncoderLoader(SharedMemoryModelLoader):
         recompute_rotary_buffers(module, torch.float32)
 
     def load_to_device(self, module: nn.Module, shm_path: str, device) -> None:
-        """Fill this rank's shard from ``shm_path`` into the (already sharded) modules on
-        ``device``."""
+        """Fill this rank's shard from ``shm_path`` into the (already sharded) modules on ``device``,
+        and replace ``module.embed_tokens`` with a :class:`HostEmbedding` over the staged table."""
         state_dict = read_shm(shm_path, "cpu")
+        # The vocabulary table is replicated, not sharded, and an encode reads only its prompt's rows:
+        # serve them from the mmap'd /dev/shm table, which all ranks on the host share, instead of a
+        # full device copy per rank.
+        module.embed_tokens = HostEmbedding(state_dict.pop("embed_tokens.weight"))
         self._materialize_shards(module, state_dict, device)

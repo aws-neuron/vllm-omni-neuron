@@ -40,9 +40,9 @@ from vllm_omni_neuron.diffusion.models.ltx2.ltx2_fused_attention import (
     move_tensor_fields,
 )
 
-#: The kernel, from the vendored copy of its library (see ``kernels/nkilib_ltx2``).
+#: The kernel, from the vendored copy of its library (see ``kernels/ltx2/nkilib_ltx2``).
 _KERNEL_MODULE = (
-    "vllm_omni_neuron.kernels.nkilib_ltx2.experimental.attention.audio_cross_attention_ltx2"
+    "vllm_omni_neuron.kernels.ltx2.nkilib_ltx2.experimental.attention.audio_cross_attention_ltx2"
 )
 
 

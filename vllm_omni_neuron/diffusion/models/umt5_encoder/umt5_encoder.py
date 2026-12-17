@@ -607,7 +607,10 @@ class NeuronTextEncoderWrapper(nn.Module):
             rank: [1] tensor containing the TP rank, passed as a dynamic input
                 so the compiled graph is rank-independent (same NEFF for all ranks).
         """
-        hidden_states = self.embed_tokens(input_ids, rank=rank)
+        if self._tp_size > 1:
+            hidden_states = self.embed_tokens(input_ids, rank=rank)
+        else:
+            hidden_states = self.embed_tokens(input_ids)
 
         # Build attention mask: [B, 1, 1, T] with -inf for padding
         extended_mask = attention_mask[:, None, None, :]

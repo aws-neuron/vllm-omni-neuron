@@ -69,6 +69,8 @@ class FluxPromptEmbeds(NamedTuple):
 class NeuronFluxPipeline(FluxPipeline):
     """FLUX.1-dev on Neuron: compiled text encoders, TP/CP DiT, distributed VAE, per-image loop."""
 
+    supports_cpu_compile = True
+
     dummy_run_num_frames = 0
 
     def __init__(self, *, od_config, prefix: str = ""):

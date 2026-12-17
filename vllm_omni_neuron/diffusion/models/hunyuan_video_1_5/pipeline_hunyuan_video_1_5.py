@@ -518,8 +518,8 @@ class NeuronHunyuanVideoPipeline(NeuronCFGParallelMixin, HunyuanVideo15Pipeline)
         )
 
     def _build_qwen_encoder(self, model) -> None:
-        """Build the Qwen2.5-VL text encoder on the meta device and its TP-sharded loader, which loads
-        this rank's fp16 shard for each encode and offloads it afterwards."""
+        """Build the Qwen2.5-VL text encoder on the meta device and its TP-sharded loader;
+        ``load_weights`` loads this rank's fp16 shard."""
         from transformers import AutoConfig
         from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLTextModel
 
@@ -707,22 +707,25 @@ class NeuronHunyuanVideoPipeline(NeuronCFGParallelMixin, HunyuanVideo15Pipeline)
         """Move only the DiT to the given device/dtype and return ``self``.
 
         Overrides the base ``to``, which would move every component. The VAE and text encoders manage
-        their own placement (the Qwen encoder materialises per encode), so only the transformer is moved
+        their own placement (the Qwen encoder through its loader), so only the transformer is moved
         here.
         """
         self.transformer.to(*args, **kwargs)
         return self
 
     def load_weights(self, weights=None):
-        """Load this rank's DiT shard from the checkpoint's ``transformer`` directory.
+        """Load this rank's DiT and Qwen text-encoder shards onto the device, where they stay.
 
-        Only the DiT is loaded here; ``__init__`` loads the VAE and ByT5 encoder, and the Qwen encoder
-        loads per encode.
+        ``__init__`` loads the VAE and ByT5 encoder.
 
         Args:
             weights: unused; accepted for signature compatibility with the base method.
+
+        Raises:
+            RuntimeError: /dev/shm has no room for the staged text encoder.
         """
         self.transformer.load_weights(os.path.join(self._model_dir, "transformer"))
+        self._text_encoder_loader.load()
 
     # ------------------------------------------------------------------
     def _get_rotary_emb(self, latent_geometry: tuple, device) -> tuple:
@@ -794,12 +797,7 @@ class NeuronHunyuanVideoPipeline(NeuronCFGParallelMixin, HunyuanVideo15Pipeline)
         text-encode time when perf collection is on."""
         kwargs["device"] = self.device
         encode_start = time.perf_counter() if self._collect_perf else None
-        # Load this rank's encoder shard for the inherited encode_prompt, then offload it.
-        with self._text_encoder_loader.device_session():
-            # No wait before the offload: a queued launch keeps its input slices until it completes, and
-            # an NRT slice holds a reference on its parent storage, so freeing the weights cannot pull
-            # memory from under a queued encoder graph.
-            embeds = super().encode_prompt(**kwargs)
+        embeds = super().encode_prompt(**kwargs)
         if encode_start is not None:
             self._stage_seconds["text_encode"] = time.perf_counter() - encode_start
         return embeds
@@ -912,7 +910,9 @@ class NeuronHunyuanVideoPipeline(NeuronCFGParallelMixin, HunyuanVideo15Pipeline)
         )
         mask = text_inputs.attention_mask
         embed = self._lite_graph("_compiled_qwen_prompt")
-        embeds = embed(text_inputs.input_ids.to(device), mask.to(device))
+        # The vocabulary table stays on the host (HostEmbedding); only the prompt's rows reach the device.
+        inputs_embeds = self.text_encoder.embed_tokens(text_inputs.input_ids).to(device)
+        embeds = embed(inputs_embeds, mask.to(device))
         # The mask is consumed host-side (build_encoder_gather_index); keep it there.
         return embeds, mask[:, crop_start:]
 

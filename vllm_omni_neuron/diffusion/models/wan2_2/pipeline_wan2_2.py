@@ -9,6 +9,7 @@ predict_noise() from vllm-omni's Wan22Pipeline. Overrides __init__()
 (path-based TP-sharded loading).
 """
 
+import copy
 import json
 import logging
 import math
@@ -18,12 +19,15 @@ import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
 from transformers import AutoTokenizer
+from vllm.sequence import IntermediateTensors
 from vllm_omni.config.stage_config import DiffusionStageRole, resolve_diffusion_stage_role
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.distributed.parallel_state import get_pp_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
@@ -40,6 +44,11 @@ from vllm_omni_neuron.diffusion.distributed.autoencoders.autoencoder_kl_wan impo
     NeuronAutoencoderKLWan,
 )
 from vllm_omni_neuron.diffusion.distributed.cfg_parallel import NeuronCFGParallelMixin
+from vllm_omni_neuron.diffusion.distributed.pipeline_parallel import (
+    NeuronPipelineParallelMixin,
+    recv_via_host,
+)
+from vllm_omni_neuron.diffusion.host_valued import HostValued
 from vllm_omni_neuron.diffusion.models.umt5_encoder.umt5_encoder import (
     NeuronTextEncoderWrapper,
 )
@@ -325,6 +334,10 @@ class NeuronFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
         so cast on CPU first and transfer afterwards -- same tensor, two steps.
         """
         super().set_timesteps(num_inference_steps, device=None, sigmas=sigmas, mu=mu, shift=shift)
+        self.host_timesteps = self.timesteps.tolist()
+        # A request starts at step 0, so step() does not search the device timesteps (a
+        # placeholder in CPU compile) for its index.
+        self._begin_index = 0
         if device is not None and torch.device(device).type != "cpu":
             self.timesteps = self.timesteps.to(device)
 
@@ -349,6 +362,10 @@ class NeuronFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
             or compiled_custom_schedule is None
         ):
             return self._set_timesteps_via_cpu(num_inference_steps, device, sigmas, mu, shift)
+        # The device timesteps are placeholders in CPU compile, so the loop reads this host
+        # copy. Upstream takes custom sigmas only as an array.
+        host_sigmas = None if sigmas is None else np.asarray(sigmas, dtype=np.float64)
+        self._set_timesteps_via_cpu(num_inference_steps, None, host_sigmas, mu, shift)
 
         if self.config.use_dynamic_shifting and mu is None:
             raise ValueError("Must pass a value for `mu` when `use_dynamic_shifting` is True")
@@ -407,7 +424,7 @@ class NeuronFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
         self.model_outputs = [None] * self.config.solver_order
         self.timestep_list = [None] * self.config.solver_order
         self.lower_order_nums = 0
-        self.last_sample = self._step_index = self._begin_index = None
+        self.last_sample = self._step_index = None
 
     def convert_model_output(
         self,
@@ -585,7 +602,7 @@ class NeuronFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
         )
 
 
-class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
+class NeuronWanPipeline(NeuronPipelineParallelMixin, NeuronCFGParallelMixin, Wan22Pipeline):
     """Wan 2.2 T2V pipeline for Neuron.
 
     Subclasses vllm-omni's Wan22Pipeline, inheriting forward(), encode_prompt(),
@@ -600,6 +617,10 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
     single-replica behavior is unchanged. Wan22Pipeline already inherits
     CFGParallelMixin, so the C3 linearization is well-defined.
     """
+
+    supports_cpu_compile = True
+
+    _cross_attention_kv_cache_capacity = _MAX_CROSS_ATTENTION_KV_CACHE_ENTRIES_PER_EXPERT
 
     @staticmethod
     def _cfg_combine(
@@ -726,10 +747,16 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         # The requested vae_patch_parallel_size is clamped to the world size.
         # Surplus ranks join collectives (keeping the group in lockstep) but
         # decode nothing.
-        vae_pp_size = int(getattr(od_config.parallel_config, "vae_patch_parallel_size", 1) or 1)
+        parallel_config = od_config.parallel_config
+        vae_pp_size = int(getattr(parallel_config, "vae_patch_parallel_size", 1) or 1)
         if dist.is_initialized() and vae_pp_size > 1:
             requested = vae_pp_size
-            vae_pp_size = min(vae_pp_size, dist.get_world_size())
+            max_vae_ranks = dist.get_world_size()
+            if getattr(parallel_config, "pipeline_parallel_size", 1) > 1:
+                max_vae_ranks = (
+                    parallel_config.tensor_parallel_size * parallel_config.sequence_parallel_size
+                )
+            vae_pp_size = min(vae_pp_size, max_vae_ranks)
             logger.info(
                 "VAE patch parallel: requested=%d, actual group size=%d",
                 requested,
@@ -1040,12 +1067,33 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         first_frame_mask=None,
         generator=None,
     ):
+        pipelined = (
+            self.od_config.parallel_config.pipeline_parallel_size > 1
+            and latents.shape[0] > 1
+            and latent_condition is None
+        )
+        self._cross_attention_kv_cache_capacity = (
+            _MAX_CROSS_ATTENTION_KV_CACHE_ENTRIES_PER_EXPERT
+            * (latents.shape[0] if pipelined else 1)
+        )
+        if pipelined:
+            return self._diffuse_requests_through_pipeline(
+                latents,
+                timesteps,
+                prompt_embeds,
+                negative_prompt_embeds,
+                guidance_low,
+                guidance_high,
+                boundary_timestep,
+                attention_kwargs,
+            )
         # Keep the scheduler's FP32 state through the upstream loop. Lite cannot
         # perform its eager latents.to(transformer_dtype); predict_noise casts only
         # the DiT input inside a compiled graph instead.
-        return super().diffuse(
+        return Wan22Pipeline.diffuse(
+            self,
             latents=latents,
-            timesteps=timesteps,
+            timesteps=HostValued.wrap(timesteps, self._host_timesteps(timesteps)),
             prompt_embeds=prompt_embeds,
             negative_prompt_embeds=negative_prompt_embeds,
             guidance_low=guidance_low,
@@ -1057,6 +1105,110 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
             first_frame_mask=first_frame_mask,
             generator=generator,
         )
+
+    def _host_timesteps(self, timesteps: torch.Tensor) -> list[float]:
+        """Return the host copy that set_timesteps keeps of ``timesteps``."""
+        host = getattr(self.scheduler, "host_timesteps", None)
+        # The DMD Euler scheduler keeps no host copy.
+        return timesteps.tolist() if host is None else host
+
+    def _request_scheduler(self) -> NeuronFlowUniPCMultistepScheduler:
+        """Return a scheduler that shares this schedule but keeps its own solver history."""
+        scheduler = copy.copy(self.scheduler)
+        scheduler.model_outputs = [None] * scheduler.config.solver_order
+        scheduler.timestep_list = [None] * scheduler.config.solver_order
+        return scheduler
+
+    def _split_requests(self, tensor: torch.Tensor) -> list[torch.Tensor]:
+        """Split ``tensor`` along the batch into one device tensor per request, with no host copy."""
+        parts = tensor.split(1)
+        if is_lite_runtime():
+            return [torch.empty_like(part).copy_(part) for part in parts]
+        return list(parts)
+
+    def _diffuse_requests_through_pipeline(
+        self,
+        latents,
+        timesteps,
+        prompt_embeds,
+        negative_prompt_embeds,
+        guidance_low,
+        guidance_high,
+        boundary_timestep,
+        attention_kwargs,
+    ):
+        """Denoise a T2V batch one request at a time so PP stages work on different requests.
+
+        Each request carries its own scheduler, and its latents return to the first stage as
+        soon as the last stage steps it. The first stage receives them just before that
+        request's next step, so it computes the other requests meanwhile.
+        """
+        pp_group = get_pp_group()
+        last_stage = pp_group.world_size - 1
+        request_latents = self._split_requests(latents)
+        positive = self._split_requests(prompt_embeds)
+        negative = (
+            self._split_requests(negative_prompt_embeds)
+            if negative_prompt_embeds is not None
+            else [None] * len(positive)
+        )
+        schedulers = [self._request_scheduler() for _ in request_latents]
+        host_timesteps = self._host_timesteps(timesteps)
+        for step_idx, t in enumerate(timesteps):
+            self._current_timestep = t
+            # The host copy: in CPU compile the device timestep is a placeholder.
+            low_noise = (
+                boundary_timestep is not None and host_timesteps[step_idx] < boundary_timestep
+            )
+            if low_noise:
+                current_model = (
+                    self.transformer if self.transformer_2 is None else self.transformer_2
+                )
+                guidance_scale = guidance_high
+            else:
+                current_model = self.transformer_2 if self.transformer is None else self.transformer
+                guidance_scale = guidance_low
+            do_true_cfg = guidance_scale > 1.0 and negative_prompt_embeds is not None
+            for index, scheduler in enumerate(schedulers):
+                if pp_group.is_first_rank and step_idx > 0:
+                    request_latents[index] = recv_via_host(pp_group, last_stage, self.device)[
+                        "latents"
+                    ]
+                kwargs = {
+                    "hidden_states": (
+                        request_latents[index]
+                        if is_lite_runtime()
+                        else request_latents[index].to(current_model.dtype)
+                    ),
+                    "timestep": t.expand(1),
+                    "attention_kwargs": attention_kwargs or {},
+                    "return_dict": False,
+                    "current_model": current_model,
+                }
+                noise_pred = self.predict_noise_maybe_with_cfg(
+                    do_true_cfg=do_true_cfg,
+                    true_cfg_scale=guidance_scale,
+                    positive_kwargs={**kwargs, "encoder_hidden_states": positive[index]},
+                    negative_kwargs=(
+                        {**kwargs, "encoder_hidden_states": negative[index]}
+                        if do_true_cfg
+                        else None
+                    ),
+                    cfg_normalize=False,
+                )
+                if pp_group.is_last_rank:
+                    request_latents[index] = self.scheduler_step_maybe_with_cfg(
+                        noise_pred,
+                        t,
+                        request_latents[index],
+                        do_true_cfg,
+                        per_request_scheduler=scheduler,
+                    )
+        if not pp_group.is_first_rank:
+            return latents
+        host = torch.device("cpu")
+        final = [recv_via_host(pp_group, last_stage, host)["latents"] for _ in request_latents]
+        return torch.cat(final).to(self.device)
 
     def _cast_device_dtype(self, tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """Change a device-resident tensor's dtype, in-graph under Lite.
@@ -1170,14 +1322,14 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         kv_cache: tuple[torch.Tensor, ...],
     ) -> None:
         self._cross_attention_kv_cache[key] = _CrossAttentionKVCacheEntry(context, kv_cache)
-        if len(self._cross_attention_kv_cache) > _MAX_CROSS_ATTENTION_KV_CACHE_ENTRIES_PER_EXPERT:
+        if len(self._cross_attention_kv_cache) > self._cross_attention_kv_cache_capacity:
             if not self._warned_unstable_cross_attention_context:
                 self._warned_unstable_cross_attention_context = True
                 logger.warning(
                     "Cross-attention K/V cache exceeded %d entries for one expert, so the "
                     "encoder context tensors are not being reused across denoise steps. The "
                     "cache is being re-projected every step; expect no speedup from it.",
-                    _MAX_CROSS_ATTENTION_KV_CACHE_ENTRIES_PER_EXPERT,
+                    self._cross_attention_kv_cache_capacity,
                 )
             # dicts preserve insertion order; discard the oldest context.
             self._cross_attention_kv_cache.pop(next(iter(self._cross_attention_kv_cache)))
@@ -1209,7 +1361,7 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         self._store_cross_attention_kv(context, key, tuple(kv_cache))
         return noise_pred
 
-    def predict_noise(self, current_model=None, **kwargs):
+    def predict_noise(self, current_model=None, intermediate_tensors=None, **kwargs):
         timestep = kwargs["timestep"]
         lite_runtime = is_lite_runtime()
         if lite_runtime:
@@ -1228,7 +1380,9 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         # Match the upstream default before the cache needs the selected expert.
         if current_model is None:
             current_model = self.transformer
-        if lite_runtime:
+        if intermediate_tensors is not None:
+            kwargs["pp_hidden_states"] = intermediate_tensors["hidden_states"]
+        elif lite_runtime:
             kwargs["hidden_states"] = self._cast_device_dtype(
                 kwargs["hidden_states"], current_model.dtype
             )
@@ -1250,6 +1404,8 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
                 noise_pred = noise_pred[0]
             if not isinstance(noise_pred, torch.Tensor):
                 raise TypeError("Lite transformer output must resolve to a tensor")
+        if not getattr(current_model, "is_last_pp_stage", True):
+            return IntermediateTensors({"hidden_states": noise_pred})
         return noise_pred
 
     def scheduler_step_maybe_with_cfg(
@@ -1261,7 +1417,7 @@ class NeuronWanPipeline(NeuronCFGParallelMixin, Wan22Pipeline):
         per_request_scheduler=None,
         generator=None,
     ):
-        if is_lite_runtime():
+        if is_lite_runtime() and noise_pred is not None:
             noise_pred = self._cast_device_dtype(noise_pred, latents.dtype)
         latents = super().scheduler_step_maybe_with_cfg(
             noise_pred,

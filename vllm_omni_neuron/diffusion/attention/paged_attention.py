@@ -21,7 +21,7 @@ serves every chunk. The pass's inputs (:class:`PagedAttentionInputs`):
 
 * **Paged FA2 kernel** :func:`nki_fa2_paged_attend` (on device at LNC 1 or LNC 2, on Trainium 2
   and Trainium 3; the DiT's path; at LNC 2 the two cores of the logical rank split the heads, an
-  odd head by query rows): ``kernels/nkilib/experimental/fa2/fa2_paged.py`` reads the history
+  odd head by query rows): ``kernels/lingbot_world/nkilib/experimental/fa2/fa2_paged.py`` reads the history
   through the block table on chip (indirect DMA), masks it from ``bounds``, all-gathers the
   chunk's K/V over CP inside the history pass (CP 1: no collective; exact online softmax) and,
   on the commit pass, writes the chunk into the pool in place.
@@ -54,7 +54,7 @@ from vllm_neuron.functional.attention.attention_cte import MAX_BS, MAX_HEAD_DIM,
 from vllm_omni_neuron import envs
 from vllm_omni_neuron.diffusion.device import can_run_kernel
 from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
-from vllm_omni_neuron.kernels.nkilib.experimental.fa2.fa2_paged import (
+from vllm_omni_neuron.kernels.lingbot_world.nkilib.experimental.fa2.fa2_paged import (
     fa2_paged_cache_attention_cp_gather as _fa2_paged_attention_kernel,
 )
 from vllm_omni_neuron.lite_compat import wrap_nki_kernel

@@ -4072,17 +4072,18 @@ class NeuronLTX2Pipeline(NeuronCFGParallelMixin, LTX2Pipeline):
             RuntimeError: Expected self.dtype() == dst.dtype() to be true, but got false
 
         This rebinds ``forward`` on the instance, so the upstream body runs with host
-        tensors.
+        tensors in the connector dtype. The rebind also applies when the connectors run on
+        the pipeline device in another dtype (fp32 connectors in CPU mode).
         """
-        if str(self.text_encoder_device) == str(self.device):
+        compute_dtype = getattr(self, "_text_dtype", self.dtype)
+        out_dtype = self.dtype
+        if str(self.text_encoder_device) == str(self.device) and compute_dtype == out_dtype:
             return
 
         connectors = self.connectors if connectors is None else connectors
         host = self.text_encoder_device
         target = self.device
         inner = connectors.forward
-        compute_dtype = getattr(self, "_text_dtype", self.dtype)
-        out_dtype = self.dtype
 
         def _to(value, device, dtype):
             # Cast on the host only. Neuron cannot cast a device tensor.

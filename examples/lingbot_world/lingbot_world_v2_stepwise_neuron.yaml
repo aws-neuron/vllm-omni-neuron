@@ -8,7 +8,8 @@
 #
 # vLLM-Omni 0.32's diffusion stages hand off once per request (no per-chunk hand-off between
 # stages), and multi-stage pipelines reject `session.interaction` / `session.playback`; so LingBot
-# runs as one engine stage and overlaps ENCODE / DECODE on its role workers inside it.
+# runs as one engine stage and overlaps ENCODE / DECODE on its role workers inside it
+# (disaggregated serving).
 # TODO: move ENCODE / DECODE to separate engine stages once vLLM-Omni streams diffusion stages
 # (per-chunk hand-off and session.interaction across stages); the role entries map onto them.
 #

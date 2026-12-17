@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from inspect import signature
 
 import torch
+from vllm_neuron import envs
 
 from vllm_omni_neuron.lite_compat import get_platform_family
 
@@ -110,7 +111,10 @@ def session_requirement_bytes(cache, sessions: int) -> tuple[int, int]:
 
 
 def _on_device(tensor: torch.Tensor) -> bool:
-    return tensor.device.type != "cpu" and not tensor.is_meta
+    """Whether ``tensor`` is on the device that the pipeline runs on (the host in CPU mode)."""
+    if tensor.is_meta:
+        return False
+    return envs.VLLM_NEURON_CPU_MODE or tensor.device.type != "cpu"
 
 
 def resident_tensor_bytes(modules: Iterable[torch.nn.Module]) -> int:

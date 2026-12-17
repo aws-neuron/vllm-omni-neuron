@@ -16,6 +16,10 @@ Payloads (:mod:`.payload`, keyed ``{request}_{stage}_{chunk}``) travel through u
 other ranks. Per-rank queues carry the requests (with small inputs: tokens, the source image),
 readiness, the payloads' connector handles and errors; every rank runs the requests in order.
 
+When ``lingbot_aux.roles`` lists the DiT stage's own devices instead, no role-worker world
+starts: ENCODE and DECODE run in the pipeline on the DiT's ranks (monolithic serving,
+:func:`monolithic_grid`).
+
 The top level is standard library only: the spawned children import it before they pin their
 cores.
 """
@@ -55,6 +59,11 @@ DEFAULT_ROLES = {
     "condition": {"devices": "64-79", "model_config": {"lingbot_vae_grid": [2, 8]}},
     "decode": {"devices": "64-79", "model_config": {"lingbot_vae_grid": [2, 8]}},
 }
+
+#: The VAE grids the role workers serve on Neuron (``lingbot_vae_grid`` of the condition and
+#: decode entries), the two with device runs: 2 x 8 (16 cores, UMT5 TP16) and 2 x 4 (8 cores,
+#: UMT5 TP8). CPU mode serves any grid that covers the role workers.
+SUPPORTED_VAE_GRIDS = ([2, 8], [2, 4])
 
 DEFAULT_AUX = {
     "roles": DEFAULT_ROLES,
@@ -104,6 +113,13 @@ def parse_cores(value) -> tuple[int, ...]:
         elif part:
             cores.append(int(part))
     return tuple(cores)
+
+
+def _cpu_mode() -> bool:
+    """Whether the plugin runs without Neuron hardware (``VLLM_NEURON_CPU_MODE``)."""
+    from vllm_neuron import envs
+
+    return bool(envs.VLLM_NEURON_CPU_MODE)
 
 
 def role_world(aux_config: dict, *, geometry: dict) -> RoleWorld:
@@ -158,7 +174,12 @@ def role_world(aux_config: dict, *, geometry: dict) -> RoleWorld:
     for name in COMPONENT_ROLES:
         own = dict(entries[name].get("model_config") or {})
         if name != "text":
-            grid = [int(v) for v in own.get("lingbot_vae_grid") or (1, world)]
+            if not own.get("lingbot_vae_grid"):
+                raise ValueError(
+                    f"lingbot_aux.roles.{name}: give lingbot_vae_grid ([2, 8] on 16 devices or "
+                    "[2, 4] on 8)"
+                )
+            grid = [int(v) for v in own["lingbot_vae_grid"]]
             if len(grid) != 2 or grid[0] * grid[1] != world:
                 raise ValueError(
                     f"lingbot_aux.roles.{name}: lingbot_vae_grid {grid} does not cover its "
@@ -174,6 +195,145 @@ def role_world(aux_config: dict, *, geometry: dict) -> RoleWorld:
     port = int(aux_config.get("base_port", DEFAULT_AUX["base_port"]))
     root = int(aux_config.get("root_comm_base_port", DEFAULT_AUX["root_comm_base_port"]))
     return RoleWorld(cores, port, root, model_config)
+
+
+# --------------------------------------------------------------------------- monolithic serving
+
+#: The VAE grids monolithic serving is validated with on device: what this gates is the grid
+#: (8 x 8 over a 64-rank DiT, TP8 x CP8). Whether a frame size splits into it is the geometry
+#: checks' of :func:`monolithic_grid` (and the model's own size support); a grid that passes them
+#: but is not listed is refused as not validated.
+VALIDATED_MONOLITHIC_VAE_GRIDS = frozenset({(8, 8)})
+
+
+def _span(cores) -> str:
+    """``(5, 0, 1, 2)`` -> ``"0-2,5"``."""
+    runs: list[list[int]] = []
+    for core in sorted(set(cores)):
+        if runs and core == runs[-1][1] + 1:
+            runs[-1][1] = core
+        else:
+            runs.append([core, core])
+    return ",".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in runs)
+
+
+def dit_cores(world_size: int) -> tuple[int, ...]:
+    """The DiT stage's cores, one per rank: ``NEURON_VISIBLE_DEVICES`` (set from the stage's
+    ``devices``), else cores ``0`` to ``world_size - 1`` (vLLM Neuron's default). LingBot serves
+    one replica, so the stage's devices are its ``world_size`` ranks' cores. Raises when they
+    repeat a core or do not give each rank one core."""
+    value = os.environ.get("NEURON_VISIBLE_DEVICES", "").strip()
+    cores = parse_cores(value) if value else tuple(range(world_size))
+    repeated = sorted({c for c in cores if cores.count(c) > 1})
+    if repeated:
+        raise ValueError(
+            f"the DiT stage's devices repeat cores {_span(repeated)}: give the stage one device "
+            "per rank"
+        )
+    if len(cores) != world_size:
+        raise ValueError(
+            f"the DiT stage's devices {_span(cores)} are {len(cores)} cores for its "
+            f"{world_size} ranks: give the stage one device per rank"
+        )
+    return cores
+
+
+def monolithic_grid(
+    world: RoleWorld, *, dit_cores: tuple[int, ...], geometry: dict
+) -> tuple[int, int] | None:
+    """The serving placement of the roles' world (:func:`role_world`) beside the DiT stage's
+    ``dit_cores``: ``None`` when the roles are on other cores (disaggregated serving), the VAE
+    grid ``(n_h, n_w)`` when they are on exactly the DiT's cores (monolithic serving: UMT5
+    tensor-parallel over the DiT's ranks, the grid one block per rank; :func:`role_world` has
+    checked that it covers them). ``geometry``: ``ar_diffusion_height`` / ``ar_diffusion_width``
+    and the VAE's ``vae_scale_factor_spatial``. Raises for a placement LingBot does not serve:
+
+    * the roles' devices overlap the DiT's in part: UMT5 and the VAE on some of the DiT's cores
+      do not fit in device memory beside the DiT's K/V pool;
+    * the width does not split into whole latent cells per block, the height is not whole
+      latent rows, or its padding (``SpatialShardContext.pad_to_grid``, the encoder's pixel rows
+      and the decoder's latent rows) would reach past the last grid row;
+    * a grid not in :data:`VALIDATED_MONOLITHIC_VAE_GRIDS`.
+
+    The check runs before any core loads.
+    """
+    roles, dit = set(world.cores), set(dit_cores)
+    if not roles & dit:
+        return None
+    if roles != dit:
+        raise ValueError(
+            f"lingbot_aux.roles: devices {_span(world.cores)} overlap the DiT's devices "
+            f"{_span(dit_cores)} in part: list the DiT's devices (monolithic serving) or cores "
+            "beside them (disaggregated serving); UMT5 and the VAE on some of the DiT's cores do "
+            "not fit in device memory beside the DiT's K/V pool"
+        )
+    n_h, n_w = (int(v) for v in world.model_config["lingbot_vae_grid"])
+    height, width = int(geometry["ar_diffusion_height"]), int(geometry["ar_diffusion_width"])
+    cell = int(geometry["vae_scale_factor_spatial"])
+    if width % (cell * n_w):
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid splits width {width} into blocks whose sides do not "
+            f"divide by {cell}"
+        )
+    if height % cell:
+        raise ValueError(f"height {height} is not a whole number of {cell}-pixel latent rows")
+    from vllm_omni_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import (
+        SpatialShardContext,
+    )
+
+    ctx = SpatialShardContext(n_h=n_h, n_w=n_w, rank=0, all_gather=None)
+    try:
+        ctx.pad_to_grid(height, cell)  # the encoder's pixel rows
+        ctx.pad_to_grid(height // cell)  # the decoder's latent rows
+    except ValueError:
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid cannot pad height {height}: the pad rows would reach "
+            "past the last grid row"
+        ) from None
+    if (n_h, n_w) not in VALIDATED_MONOLITHIC_VAE_GRIDS:
+        validated = ", ".join(
+            f"[{a}, {b}] on {a * b} devices" for a, b in sorted(VALIDATED_MONOLITHIC_VAE_GRIDS)
+        )
+        raise ValueError(
+            f"lingbot_aux.roles: lingbot_vae_grid [{n_h}, {n_w}] on the DiT's {world.world_size} "
+            f"devices is not device-validated for monolithic serving: give {validated}"
+        )
+    return n_h, n_w
+
+
+def _check_disaggregated_grid(world: RoleWorld) -> None:
+    """Disaggregated serving's VAE grid must be one of :data:`SUPPORTED_VAE_GRIDS` on Neuron
+    (CPU mode builds any grid that covers the role workers)."""
+    grid = list(world.model_config["lingbot_vae_grid"])
+    if grid not in SUPPORTED_VAE_GRIDS and not _cpu_mode():
+        raise ValueError(
+            f"lingbot_aux.roles: lingbot_vae_grid {grid} is not supported: give [2, 8] on 16 "
+            "devices or [2, 4] on 8"
+        )
+
+
+def serving_placement(
+    aux_config: dict, *, geometry: dict, world_size: int
+) -> tuple[tuple[int, int] | None, RoleWorld]:
+    """The FULL stage's ENCODE / DECODE placement, validated before any core loads: the roles'
+    world of ``aux_config`` (``lingbot_aux``, :func:`role_world`) and, when it is on the DiT
+    stage's devices (:func:`dit_cores` of its ``world_size`` ranks), the monolithic VAE grid
+    (:func:`monolithic_grid`; ``None``: disaggregated serving). Monolithic serving's DiT ranks
+    are physical cores: it needs LNC 1."""
+    world = role_world(aux_config, geometry=geometry)
+    grid = monolithic_grid(world, dit_cores=dit_cores(world_size), geometry=geometry)
+    if grid is None:
+        _check_disaggregated_grid(world)
+    if grid is not None:
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        lnc = get_logical_nc_config()
+        if lnc != 1:
+            raise ValueError(
+                "LingBot monolithic serving needs one logical core per physical core; "
+                f"NEURON_LOGICAL_NC_CONFIG is {lnc}: set NEURON_LOGICAL_NC_CONFIG=1"
+            )
+    return grid, world
 
 
 # --------------------------------------------------------------------------- payloads
@@ -237,6 +397,7 @@ def _init_world(world: RoleWorld, rank: int):
     )
     import torch
     import torch.distributed as dist
+    from vllm_neuron import envs
     from vllm_neuron.envs import get_dist_backend
     from vllm_neuron.parallel.neuron_parallel_state import (
         initialize_neuron_parallel_state,
@@ -254,7 +415,7 @@ def _init_world(world: RoleWorld, rank: int):
         world_size=world.world_size,
     )
     initialize_neuron_parallel_state(tp_global_ranks=list(range(world.world_size)), local_rank=rank)
-    device = torch.device("neuron:0")
+    device = torch.device("cpu" if envs.VLLM_NEURON_CPU_MODE else "neuron:0")
     stamp_spmd_rank_tensors(device)
     import vllm_omni.diffusion.distributed.parallel_state as omni_ps
 
@@ -265,7 +426,9 @@ def _init_world(world: RoleWorld, rank: int):
     return device
 
 
-def build_role(stage_role: str, world: RoleWorld, model_path: str, device, shared_vae=None):
+def build_role(
+    stage_role: str, world: RoleWorld, model_path: str, device, shared_vae=None, shared_ctx=None
+):
     """A role instance of the LingBot pipeline in the initialized world."""
     from types import SimpleNamespace
 
@@ -284,13 +447,16 @@ def build_role(stage_role: str, world: RoleWorld, model_path: str, device, share
         dtype=torch.bfloat16,
         device=device,
     )
-    return NeuronLingBotWorldPipeline(od_config=od_config, shared_vae=shared_vae)
+    return NeuronLingBotWorldPipeline(
+        od_config=od_config, shared_vae=shared_vae, shared_ctx=shared_ctx
+    )
 
 
 class RoleHost:
     """One rank's DECODE and ENCODE instances behind the role workers' requests.
 
-    ``build(stage_role, shared_vae=None)`` makes a role instance (tests pass stand-ins).
+    ``build(stage_role, shared_vae=None, shared_ctx=None)`` makes a role instance (tests pass
+    stand-ins).
     """
 
     def __init__(self, world: RoleWorld, rank: int, build) -> None:
@@ -298,7 +464,12 @@ class RoleHost:
         self.world_size = world.world_size
         self.connector = _connector() if rank == 0 else None
         self.decode = build("decode")
-        self.encode = build("encode", shared_vae=self.decode.vae)
+        # The condition encoder runs on the decoder's VAE and context: one set of row / column
+        # groups for both.
+        decoder = getattr(self.decode, "decoder", None)
+        self.encode = build(
+            "encode", shared_vae=self.decode.vae, shared_ctx=getattr(decoder, "ctx", None)
+        )
 
     def share(self, obj):
         """Rank 0's ``obj`` on every rank (one rank: ``obj`` itself)."""

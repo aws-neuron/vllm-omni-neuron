@@ -23,6 +23,7 @@ from vllm_omni_neuron.diffusion.models.minimax_h3.minimax_h3_transformer import 
     MiniMaxH3AdaLayerNormModulation,
     MiniMaxH3Attention,
     MiniMaxH3SwiGLU,
+    _load_qkv_kernel,
 )
 
 FP8_DTYPE = torch.float8_e4m3fn
@@ -81,7 +82,7 @@ def row_mx_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) ->
         row_mx_qkv_proj,
         row_quantize_packed,
     )
-    from vllm_omni_neuron.kernels.nkilib.core.qkv.qkv import SEQLEN_THRESHOLD_FOR_QKV_CTE
+    from vllm_omni_neuron.kernels.minimax_h3.nkilib.core.qkv.qkv import SEQLEN_THRESHOLD_FOR_QKV_CTE
 
     columns = weight.shape[1]
     lead = x.shape[:-1]
@@ -100,6 +101,7 @@ def row_mx_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) ->
         num_heads=columns // _HEAD_DIM,
         head_dim=_HEAD_DIM,
         num_kv_heads=0,
+        load_kernel=_load_qkv_kernel,
     )
     return out[:, :rows].reshape(*lead, columns)
 

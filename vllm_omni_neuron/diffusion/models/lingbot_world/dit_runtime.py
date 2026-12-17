@@ -57,7 +57,6 @@ from vllm_omni_neuron.diffusion.models.lingbot_world.chunk_prep import (
 #: neuronx-cc flags of every DiT graph (the bring-up's measured set).
 DIT_COMPILER_ARGS = (
     "-O1",
-    "--hbm-scratchpad-page-size=2048",
     "--internal-hlo2tensorizer-options=--hierarchy-splitter=false",
 )
 #: Outstanding graph launches before the driver waits for the oldest one. The runtime holds a
@@ -345,6 +344,12 @@ class LingBotDiTRuntime:
         if self.device.type != "cpu":
             self._inflight.append(tuple(out) if isinstance(out, (tuple, list)) else (out,))
         return out
+
+    def launch(self, graph, *args):
+        """Enqueue a graph that is not the DiT's own (monolithic serving's UMT5 / VAE graphs)
+        through the same bounded queue, so the bound covers every graph on
+        the cores. Returns its outputs, still in flight."""
+        return self._launch(graph, *args)
 
     def synchronize(self, tensor: torch.Tensor) -> None:
         """Wait for ``tensor`` (any output of a launch, e.g. ``x0``) on the host.

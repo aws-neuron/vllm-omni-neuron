@@ -235,6 +235,13 @@ def _nf_ring_attend(
     scale,
     num_pad_keys=0,
     fuse_kv_permute=False,
+    early_kv_permute=False,
+    qk_sumsq=None,
+    kv_ring=None,
+    local_first_bound=False,
+    kv_ring_dense=False,
+    *,
+    load_kernel,
 ):
     """Ring attention via the NKI ``ring_attention_const_max_fwd`` kernel.
 
@@ -243,9 +250,10 @@ def _nf_ring_attend(
     ``c_i = scale·‖q_i‖·max_j‖k_j‖``. Query rows do not rotate through the ring, so every
     ``c_i`` is static across ring steps and the cross-step reduction is pure addition.
 
-    The kernel source is vendored in-tree at ``vllm_omni_neuron.kernels.nkilib`` (not
-    imported from the installed nkilib wheel). It transposes Q/K to d-major internally, so
-    no tp_q/tp_k flags are needed.
+    The kernel runs from the calling model's vendored copy: ``load_kernel()`` returns that
+    copy's ``ring_attention_const_max_fwd`` module (for example the one under
+    ``vllm_omni_neuron.kernels.wan2_2.nkilib``), never the installed nkilib wheel's. It
+    transposes Q/K to d-major internally, so no tp_q/tp_k flags are needed.
 
     Input is **token-major** ``[B, local_S, N, D]`` — the layout the qkv projection + qk-norm
     + RoPE already produce, so nothing transposes on the way in. Output is d-major
@@ -262,17 +270,31 @@ def _nf_ring_attend(
     ``replica_groups`` is a tuple-of-tuples of the GLOBAL ranks of every CP ring; each
     SPMD rank resolves its own ring internally. ``num_workers`` is the CP degree.
 
-    Imports are lazy (matching the ``ActFnType`` pattern in ``TPFeedForward.forward``)
-    so importing this module stays free of the hardware-only nkilib dependency.
-    """
-    from vllm_omni_neuron.kernels.nkilib.experimental.attention.ring_attention_const_max_fwd import (
-        ring_attention_const_max_fwd,
-    )
+    With ``qk_sumsq`` (``[B, 2N, local_S]`` fp32 per-token ‖q‖², then ‖k‖²), query and key arrive
+    d-major ``[B, N, D, local_S]`` and the kernel runs its ``qk_dmajor`` path. With ``kv_ring`` (the kernel input
+    of that name), ``key`` and ``value`` are ``None``. These options and ``early_kv_permute`` reach the kernel only
+    when set, so a copy without them still runs the default path.
 
-    return wrap_nki_kernel(ring_attention_const_max_fwd, supported_lnc=(2,))(
+    ``load_kernel`` holds a static import, called only here, so importing this module, or
+    taking the fallback, imports no vendored kernel. Dynamo traces a static import inside a
+    ``fullgraph=True`` trace; it rejects ``importlib``.
+    """
+    ring = load_kernel()
+
+    dmajor = {} if qk_sumsq is None else {"qk_dmajor": True, "qk_sumsq": qk_sumsq}
+    if kv_ring is None:
+        dmajor.update(k=key, v=value)
+    else:
+        dmajor["kv_ring"] = kv_ring
+    if early_kv_permute:
+        dmajor["early_kv_permute"] = True
+    if local_first_bound:
+        dmajor["local_first_bound"] = True
+    if kv_ring_dense:
+        dmajor["kv_ring_dense"] = True
+
+    return wrap_nki_kernel(ring.ring_attention_const_max_fwd, supported_lnc=(2,))(
         q=query,
-        k=key,
-        v=value,
         replica_groups=replica_groups,
         num_workers=num_workers,
         softmax_scale=scale,
@@ -280,6 +302,72 @@ def _nf_ring_attend(
         num_pad_keys=num_pad_keys,
         fuse_kv_permute=fuse_kv_permute,
         tp_out=True,
+        **dmajor,
+    )
+
+
+def ring_attend_dmajor(
+    q_dmajor,
+    k_dmajor,
+    value,
+    qk_sumsq,
+    scale,
+    cp_size,
+    cp_replica_groups,
+    num_pad=0,
+    fuse_kv_permute=False,
+    early_kv_permute=False,
+    *,
+    load_kernel,
+):
+    """:func:`cp_self_attention` on d-major q/k ``[B, N, D, local_S]`` with their per-token ‖·‖² ``qk_sumsq``
+    ``[B, 2N, local_S]`` and token-major ``value``; returns d-major ``[B, N, D, local_S]``. Ring only."""
+    return _nf_ring_attend(
+        q_dmajor,
+        k_dmajor,
+        value,
+        replica_groups=cp_replica_groups,
+        num_workers=cp_size,
+        scale=scale,
+        num_pad_keys=num_pad,
+        fuse_kv_permute=fuse_kv_permute,
+        early_kv_permute=early_kv_permute,
+        qk_sumsq=qk_sumsq,
+        load_kernel=load_kernel,
+    )
+
+
+def ring_attend_kv_ring(
+    q_dmajor,
+    kv_ring,
+    qk_sumsq,
+    scale,
+    cp_size,
+    cp_replica_groups,
+    num_pad=0,
+    local_first_bound=False,
+    kv_ring_dense=False,
+    *,
+    load_kernel,
+):
+    """:func:`ring_attend_dmajor` on the QKV kernel's ``kv_ring_out`` K|V buffer, on a ring too short for a prefetch
+    permute to write into that buffer; ``local_first_bound`` needs the buffer from ``kv_ring_kmax`` and
+    ``kv_ring_dense`` the one from ``kv_ring_dense``."""
+    return _nf_ring_attend(
+        q_dmajor,
+        None,
+        None,
+        replica_groups=cp_replica_groups,
+        num_workers=cp_size,
+        scale=scale,
+        num_pad_keys=num_pad,
+        fuse_kv_permute=True,
+        early_kv_permute=True,
+        qk_sumsq=qk_sumsq,
+        kv_ring=kv_ring,
+        local_first_bound=local_first_bound,
+        kv_ring_dense=kv_ring_dense,
+        load_kernel=load_kernel,
     )
 
 
@@ -294,6 +382,9 @@ def cp_self_attention(
     kv_valid=None,
     num_pad=0,
     fuse_kv_permute=False,
+    early_kv_permute=False,
+    *,
+    load_kernel,
 ):
     """Context-parallel self-attention core, shared by the self-attention implementations.
 
@@ -303,7 +394,12 @@ def cp_self_attention(
 
     ``kv_valid`` ``[1, local_S]`` (1 real, 0 pad) marks this rank's pad keys and ``num_pad`` counts
     them over the CP group, where they end the sequence. Both paths exclude them exactly.
-    ``fuse_kv_permute`` makes the ring kernel rotate K and V as one joint buffer (one permute per step).
+    ``fuse_kv_permute`` makes the ring kernel rotate K and V as one joint buffer (one permute per step);
+    ``early_kv_permute`` issues its first permute before the Q transpose and the softmax bound.
+
+    ``load_kernel`` returns the calling model's vendored ``ring_attention_const_max_fwd`` module,
+    and the ring kernel runs from that copy. It only names whose copy runs. The capability check
+    below still picks the path, and the fallback never calls it.
 
     Ring attention on local K/V is the only path. Where the ring kernel cannot run (CPU mode,
     fake-tensor tracing, NKI kernels disabled) it falls back to all-gathering K/V across the
@@ -327,6 +423,8 @@ def cp_self_attention(
             scale=scale,
             num_pad_keys=num_pad,
             fuse_kv_permute=fuse_kv_permute,
+            early_kv_permute=early_kv_permute,
+            load_kernel=load_kernel,
         )
 
     # Only the fallback needs head-major

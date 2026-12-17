@@ -82,6 +82,28 @@ _CP_GATHER_MAX_TOKENS = 4608
 _QKV_AUTO_ALLOC_MIN_ROWS = 2048
 
 
+def _load_adaln_kernel():
+    """FLUX.1-dev's vendored ``adaln_quant`` module, for ``adaln_modulate``.
+
+    The bridge calls this on its kernel path only, so the import stays lazy.
+    """
+    from vllm_omni_neuron.kernels.flux.nkilib.experimental.norm import adaln_quant
+
+    return adaln_quant
+
+
+def _load_ring_kernel():
+    """FLUX.1-dev's vendored ``ring_attention_const_max_fwd`` module, for ``cp_self_attention``.
+
+    The bridge calls this on its ring path only, so the import stays lazy.
+    """
+    from vllm_omni_neuron.kernels.flux.nkilib.experimental.attention import (
+        ring_attention_const_max_fwd,
+    )
+
+    return ring_attention_const_max_fwd
+
+
 def compile_unit(
     fn: Callable, model_name: str, compiler_args: Sequence[str], *args, **kwargs
 ) -> Callable:
@@ -182,10 +204,10 @@ class _FluxAttentionBlock(nn.Module):
 
     def __init__(self, num_heads: int, head_dim: int):
         super().__init__()
-        from vllm_omni_neuron.diffusion.models.flux.kernels.gather_attention import (
+        from vllm_omni_neuron.kernels.flux.gather_attention import (
             flux_gather_attention_fwd,
         )
-        from vllm_omni_neuron.diffusion.models.flux.kernels.ring_attention import (
+        from vllm_omni_neuron.kernels.flux.ring_attention import (
             flux_ring_attention_fwd,
         )
         from vllm_omni_neuron.lite_compat import wrap_nki_kernel
@@ -276,7 +298,14 @@ class _FluxAttentionBlock(nn.Module):
         """
         if not self._use_nf_qkv_proj:
             if gamma is not None:
-                x = adaln_modulate(x, gamma, beta, eps=_NORM_EPS, norm_type="layer_norm")
+                x = adaln_modulate(
+                    x,
+                    gamma,
+                    beta,
+                    eps=_NORM_EPS,
+                    norm_type="layer_norm",
+                    load_kernel=_load_adaln_kernel,
+                )
             q, k, v = self._heads(torch.matmul(x, weight) + bias, norm_q, norm_k)
             return self._rope(q, cos, sin), self._rope(k, cos, sin), v
         from nkilib.core.utils.common_types import NormType
@@ -350,6 +379,7 @@ class _FluxAttentionBlock(nn.Module):
             self.cp_size,
             self.cp_group,
             self.cp_replica_groups,
+            load_kernel=_load_ring_kernel,
         )
 
     def _gathered_path(self, joint_tokens: int) -> bool:
@@ -417,9 +447,16 @@ class FluxDoubleBlock(_FluxAttentionBlock):
                 eps=_NORM_EPS,
                 norm_type="layer_norm",
                 fold_rows=small,
+                load_kernel=_load_adaln_kernel,
             )
             nx = adaln_modulate(
-                x, 1 + scale_msa, shift_msa, eps=_NORM_EPS, norm_type="layer_norm", fold_rows=small
+                x,
+                1 + scale_msa,
+                shift_msa,
+                eps=_NORM_EPS,
+                norm_type="layer_norm",
+                fold_rows=small,
+                load_kernel=_load_adaln_kernel,
             )
         else:
             ff_x, prev_gate, ff_c, prev_c_gate = pending
@@ -433,6 +470,7 @@ class FluxDoubleBlock(_FluxAttentionBlock):
                 gate=prev_c_gate,
                 fold_rows=small,
                 round_gated_product=True,
+                load_kernel=_load_adaln_kernel,
             )
             x, nx = adaln_modulate(
                 ff_x,
@@ -444,6 +482,7 @@ class FluxDoubleBlock(_FluxAttentionBlock):
                 gate=prev_gate,
                 fold_rows=small,
                 round_gated_product=True,
+                load_kernel=_load_adaln_kernel,
             )
         q_i, k_i, v_i = self._qkv_rope(
             self._gather(nx),
@@ -479,6 +518,7 @@ class FluxDoubleBlock(_FluxAttentionBlock):
             residual=x,
             gate=gate_msa,
             fold_rows=small,
+            load_kernel=_load_adaln_kernel,
         )
         c, nc2 = adaln_modulate(
             o_t,
@@ -489,6 +529,7 @@ class FluxDoubleBlock(_FluxAttentionBlock):
             residual=c,
             gate=c_gate_msa,
             fold_rows=small,
+            load_kernel=_load_adaln_kernel,
         )
         ff_c = self._all_reduce(self._feed_forward(self.ff_context, nc2))
         ff_x = self._scatter(self._feed_forward(self.ff, self._gather(nx2)))
@@ -555,6 +596,7 @@ class FluxSingleBlock(_FluxAttentionBlock):
             eps=_NORM_EPS,
             norm_type="layer_norm",
             fold_rows=self._gathered_path(h.shape[1] * self.tp_size),
+            load_kernel=_load_adaln_kernel,
         )
         if self.tp_size > 1:
             n = self._sp_gather(n, self.tp_group, self.tp_size)
@@ -581,7 +623,7 @@ class FluxSingleBlock(_FluxAttentionBlock):
         The CP K/V gather and the attention are separate kernels; the MLP output is an unread
         operand of the attention kernel, so the MLP runs while the gather is in flight.
         """
-        from vllm_omni_neuron.diffusion.models.flux.kernels.gather_attention import (
+        from vllm_omni_neuron.kernels.flux.gather_attention import (
             flux_attend_gathered_fwd,
             flux_gather_kv_fwd,
         )

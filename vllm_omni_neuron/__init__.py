@@ -9,7 +9,7 @@ import logging
 import sys
 import warnings
 
-from vllm_neuron import _is_cpu_mode, _is_neuron_dev
+from vllm_neuron import _is_cpu_compile, _is_cpu_mode, _is_neuron_dev
 
 from . import env_profiles
 
@@ -147,7 +147,7 @@ def neuron_omni_platform_plugin() -> str | None:
     Returns the dotted class path for NeuronOmniPlatform when running on
     Neuron hardware or in CPU mode, otherwise returns None.
     """
-    if not _is_cpu_mode() and not _is_neuron_dev():
+    if not _is_cpu_mode() and not _is_cpu_compile() and not _is_neuron_dev():
         warnings.warn(
             "No Neuron devices found and VLLM_NEURON_CPU_MODE is not set. "
             "Skipping Neuron plugin registration.",
@@ -158,6 +158,12 @@ def neuron_omni_platform_plugin() -> str | None:
     # Activation runs during ``import vllm_omni`` (patch -> mrope), before vllm-omni's
     # executor module loads and before any worker creates a process group.
     env_profiles.apply(env_profiles.PLATFORM_DEFAULTS)
+    if _is_cpu_compile():
+        # Before any Neuron tensor exists; workers inherit it.
+        env_profiles.apply(env_profiles.CPU_COMPILE_DEFAULTS)
+        from . import lite_compat
+
+        lite_compat.register_compile_only_index_select()
     # Earliest hook that runs in the process that resolves stage configs. A
     # failure here must not cost us the platform itself (the caller treats any
     # exception as "plugin not applicable"), so it only degrades to the

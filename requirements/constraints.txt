@@ -1,0 +1,6 @@
+# The exact versions that CI and the images install, with
+# "pip install -c requirements/constraints.txt". This file is not package
+# metadata. Keep each version inside its range in requirements/core.txt.
+vllm==0.32.0
+vllm-neuron==0.32.0.1.*
+vllm-omni==0.32.0

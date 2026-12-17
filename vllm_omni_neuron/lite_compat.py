@@ -6,7 +6,11 @@ mesh-registry updates require private ``_compiler`` APIs; keep those imports her
 so callers do not depend on the wheel's internal package layout.
 """
 
+import contextlib
+import os
+from collections.abc import Callable, Iterator
 from importlib import import_module
+from typing import Any
 
 from vllm_omni_neuron import envs
 
@@ -14,6 +18,8 @@ _LITE_PACKAGE_MODULE = "libtorch_neuronx_lite"
 _LITE_COMPILER_MODULE = f"{_LITE_PACKAGE_MODULE}._compiler"
 _LITE_PLATFORM_MODULE = f"{_LITE_PACKAGE_MODULE}.compile.platform"
 _LITE_MESH_REGISTRY_MODULE = f"{_LITE_COMPILER_MODULE}.distributed.mesh_registry"
+_LITE_NATIVE_BACKEND_MODULE = f"{_LITE_PACKAGE_MODULE}.compile.native_backend"
+_LITE_COMPILE_ONLY_MODULE = f"{_LITE_PACKAGE_MODULE}.compile.lite_compile_only"
 
 
 def coerce_lnc(lnc: int | None, *, supported_lnc: tuple[int, ...]) -> int:
@@ -73,6 +79,12 @@ def ensure_neuron_amp_device_module() -> None:
         module.get_amp_supported_dtype = lambda: [torch.bfloat16, torch.float16]
 
 
+if is_lite_runtime():
+    # Disable Lite's vocab-sharding FX pass. The pass is for training, and it can
+    # slow an inference graph.
+    os.environ.setdefault("TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE", "1")
+
+
 def device_count() -> int:
     """Return the visible NeuronCore count via the private compiler API."""
     compiler = import_module(_LITE_COMPILER_MODULE)
@@ -121,3 +133,69 @@ def register_process_group_replica_groups(
             "Incompatible libtorch-neuronx-lite installation: expected "
             f"{_LITE_MESH_REGISTRY_MODULE}._MESH_REGISTRY"
         ) from exc
+
+
+@contextlib.contextmanager
+def native_precompile_scope() -> Iterator[None]:
+    """Compile and save each native graph in this scope, but run none (private Lite API).
+
+    Lite queues each graph's neuronx-cc compile and waits for all of them at scope exit, so
+    the compiles run in parallel while the request traces its next graph. The traces still
+    run one at a time.
+    """
+    compile_only = import_module(_LITE_COMPILE_ONLY_MODULE)
+    native_backend = import_module(_LITE_NATIVE_BACKEND_MODULE)
+    with compile_only.lite_compile_only(), native_backend.native_precompile():
+        yield
+
+
+@contextlib.contextmanager
+def observe_native_compiles(on_compile: Callable[[], None]) -> Iterator[None]:
+    """Call ``on_compile()`` for each graph that Lite compiles in this ``with`` block.
+
+    Wraps Lite's private ``_fw_compiler``, because Lite has no public compile hook.
+    Not re-entrant or thread-safe: CPU compile runs one request at a time in one thread.
+    Lite must look up ``_fw_compiler`` at call time; if it stops, no graph is counted and
+    the case fails with "compiled no graph".
+    """
+    native_backend = import_module(_LITE_NATIVE_BACKEND_MODULE)
+    original = native_backend._fw_compiler
+
+    def observed(*args: Any, **kwargs: Any) -> Any:
+        artifact = original(*args, **kwargs)
+        on_compile()
+        return artifact
+
+    native_backend._fw_compiler = observed
+    try:
+        yield
+    finally:
+        native_backend._fw_compiler = original
+
+
+_compile_only_library = None
+
+
+def _index_select_shape_only(tensor, dim, index):
+    shape = list(tensor.shape)
+    shape[dim] = index.numel()
+    return tensor.new_empty(shape)
+
+
+def register_compile_only_index_select() -> None:
+    """Make eager ``index_select`` on Neuron tensors return a placeholder of the right shape.
+
+    Under ``NEURON_LIBTORCH_COMPILE_ONLY`` Lite allocates Neuron tensors but writes no values.
+    Lite 2.13 has no Neuron kernel for ``aten::index_select``, so its CPU fallback reads the
+    index values, gets garbage, and raises ``index out of range``. The output shape needs only
+    the index length, so this kernel returns ``new_empty`` of that shape and reads no values.
+    Call it only in CPU compile mode.
+    """
+    global _compile_only_library
+    if _compile_only_library is not None:
+        return
+    import torch
+
+    library = torch.library.Library("aten", "IMPL")
+    library.impl("index_select", _index_select_shape_only, "PrivateUse1")
+    _compile_only_library = library

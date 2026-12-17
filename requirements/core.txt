@@ -1,5 +1,7 @@
-vllm==0.32.0
-vllm-neuron==0.32.0.1.*
-vllm-omni==0.32.0
+# The dependencies of the released package (pyproject.toml reads this file).
+# Use version ranges only: no exact (==) pins and no direct-URL dependencies.
+vllm>=0.32.0,<0.33
+vllm-neuron>=0.32.0.1,<0.32.0.2
+vllm-omni>=0.32.0,<0.33
 setuptools-scm>=8
 psutil

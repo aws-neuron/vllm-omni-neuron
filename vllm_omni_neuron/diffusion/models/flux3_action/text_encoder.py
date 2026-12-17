@@ -9,6 +9,7 @@ from collections import deque
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from transformers import AutoProcessor, Qwen3VLConfig
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextRotaryEmbedding
 
@@ -37,10 +38,12 @@ class NeuronQwen3VLStackedTextModel(NeuronQwen3VLTextModel):
     stacks the selected layers' outputs into the context."""
 
     def embed(self, input_ids: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
-        """``[T]`` token IDs -> ``[T, hidden]``; ``rank`` is a graph input so every rank runs one NEFF."""
-        if self._tp_size > 1:
-            return self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
-        return self.embed_tokens(input_ids)
+        """``[T]`` token IDs -> ``[T, hidden]``; ``rank`` is a graph input so every rank runs one NEFF.
+        An eager TP all-reduce returns a waited plain tensor, which the NKI kernels of the blocks take."""
+        if self._tp_size == 1:
+            return self.embed_tokens(input_ids)
+        hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
+        return hidden.wait() if isinstance(hidden, AsyncCollectiveTensor) else hidden
 
     @staticmethod
     def block(layer, hidden_states, residual, cos, sin, bound_min, bound_max):

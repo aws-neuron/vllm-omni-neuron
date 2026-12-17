@@ -21,19 +21,23 @@ import torch
 import torch.distributed as dist
 from vllm_omni.config.stage_config import DiffusionStageRole
 from vllm_omni.diffusion.data import DiffusionOutput
-from vllm_omni.diffusion.models.lingbot_world.pipeline import _MAX_SEQUENCE_LENGTH, _uint8_frames
+from vllm_omni.diffusion.models.lingbot_world.pipeline import (
+    _MAX_SEQUENCE_LENGTH,
+    _encoder_caches_identical,
+    _uint8_frames,
+)
 
 from vllm_omni_neuron.diffusion.models.lingbot_world import dist as lingbot_dist
 from vllm_omni_neuron.diffusion.models.lingbot_world import payload as P
 
-#: neuronx-cc flags of the VAE graphs (the Wan pipeline's VAE set).
+#: neuronx-cc flags of the VAE graphs (the decoder, the condition encoder and their glue), at the
+#: compiler's default optimization level: -O1 makes the streaming condition encoder about 5x slower.
 VAE_COMPILER_ARGS = ("--model-type=unet-inference", "--auto-cast=none")
-#: neuronx-cc flags of the UMT5 graph (the Wan pipeline's text-encoder set).
+#: neuronx-cc flags of the UMT5 graph.
 TEXT_COMPILER_ARGS = (
     "--model-type=transformer",
     "--auto-cast=none",
     "-O1",
-    "--hbm-scratchpad-page-size=2048",
     "--internal-hlo2tensorizer-options=--hierarchy-splitter=false",
 )
 
@@ -97,18 +101,27 @@ def load_wan_vae(model_path: str, device):
 
 
 class LingBotEncodeRole:
-    """ENCODE: UMT5 and the streaming condition encoder (on ``vae``: the decoder's, if given)."""
+    """ENCODE: UMT5 and the streaming condition encoder (on ``vae`` and ``ctx``: the decoder's
+    VAE and spatial-shard context, if given)."""
 
-    def _init_encode_role(self, model_config: dict, *, compile_graphs: bool, vae=None) -> None:
+    def _init_encode_role(
+        self, model_config: dict, *, compile_graphs: bool, vae=None, ctx=None
+    ) -> None:
         group, world = _world()
         self.sharded_encoder = None
         self._build_text_encoder(group, world, compile_graphs=compile_graphs)
         self._build_condition_encoder(
-            group, world, _grid(model_config, world), vae=vae, compile_graphs=compile_graphs
+            group,
+            world,
+            _grid(model_config, world),
+            vae=vae,
+            ctx=ctx,
+            compile_graphs=compile_graphs,
         )
         self._zeros: dict[tuple, Any] = {}
         if compile_graphs:
-            # UMT5, and the opening (1 frame) and continuation (4 frames) encoder graphs.
+            # UMT5, and every encoder graph: the opening (1 frame) graph, and the 4-frame
+            # step's segments, which the second chunk's first step all runs.
             ids = torch.zeros(1, _MAX_SEQUENCE_LENGTH, dtype=torch.long)
             self.encode_prompt_payload("__warmup__", ids, torch.ones_like(ids))
             image = torch.zeros(1, 3, 1, self._ar_height, self._ar_width)
@@ -148,8 +161,9 @@ class LingBotEncodeRole:
             )
         self.text_encoder = encoder.to(self.device)
 
-    def _build_condition_encoder(self, group, world, grid, *, vae, compile_graphs) -> None:
-        # The decoder's VAE when given: only the encoder graphs are added.
+    def _build_condition_encoder(self, group, world, grid, *, vae, ctx, compile_graphs) -> None:
+        # The decoder's VAE when given: only the encoder graphs are added. The decoder's context
+        # when given: the encoder exchanges over its row / column groups (created once).
         self.condition_vae = vae if vae is not None else load_wan_vae(self._model_path, self.device)
         compile_kwargs = {
             "backend": _compile_backend() if compile_graphs else None,
@@ -161,7 +175,9 @@ class LingBotEncodeRole:
                 SpatialShardedWanEncoder,
             )
 
-            self.sharded_encoder = SpatialShardedWanEncoder(self.condition_vae, group, *grid)
+            self.sharded_encoder = SpatialShardedWanEncoder(
+                self.condition_vae, group, *grid, ctx=ctx
+            )
             if compile_graphs:
                 self.sharded_encoder.compile(**compile_kwargs)
         elif compile_graphs:
@@ -169,13 +185,19 @@ class LingBotEncodeRole:
 
     # -- E: the prompt -------------------------------------------------------------------
 
+    def _umt5(self, input_ids, attention_mask) -> torch.Tensor:
+        """UMT5 of one prompt: its ``[1, tokens, hidden]`` bf16 embeddings on the device, on
+        every rank of the world."""
+        out = self.text_encoder(input_ids.to(self.device), attention_mask.to(self.device))
+        return out.last_hidden_state
+
     def encode_prompt_payload(self, request_id: str, input_ids, attention_mask):
         """UMT5 of one prompt: the E -> G prompt payload on rank 0 (``None`` elsewhere)."""
         t0 = time.perf_counter()
-        out = self.text_encoder(input_ids.to(self.device), attention_mask.to(self.device))
+        out = self._umt5(input_ids, attention_mask)
         if not lingbot_dist.is_output_rank():
             return None
-        embeds = out.last_hidden_state.cpu()
+        embeds = out.cpu()
         meta = P.chunk_metadata(request_id, P.PROMPT_CHUNK, seconds=time.perf_counter() - t0)
         return {P.PROMPT_EMBEDS: embeds, P.CONDITIONING_METADATA: meta}
 
@@ -198,7 +220,16 @@ class LingBotEncodeRole:
                 self._zeros[key] = torch.zeros(1, 3, *key, dtype=vae.dtype).to(self.device)
             x = self._zeros[key]
         if sharded is not None:
-            return sharded.encode_chunk(x, state, block=chunk > 0, full_size=(height, width))
+            # Every frame after the image is zero: the encoder's zero-input schedule applies.
+            tail = 0 if chunk > 0 else int(x.shape[2]) - 1
+            return sharded.encode_chunk(
+                x,
+                state,
+                block=chunk > 0,
+                full_size=(height, width),
+                zeros=chunk > 0,
+                zero_tail=tail,
+            )
         return vae.encode_chunk(x.to(self.device), state)
 
     def encode_condition_steps(
@@ -236,10 +267,7 @@ class LingBotEncodeRole:
             fixed = False
             if previous_latent is not None and torch.equal(latent, previous_latent):
                 history = [f.cpu() for f in state.feat_map]
-                same = previous is not None and all(
-                    torch.equal(a, b) for a, b in zip(previous, history, strict=True)
-                )
-                fixed = _agreed(same, rank0=False)
+                fixed = _agreed(_encoder_caches_identical(previous, history), rank0=False)
                 previous = history
             else:
                 previous = None
@@ -266,7 +294,8 @@ class LingBotDecodeRole:
         if compile_graphs:
             # The opening-frame and steady-state graphs (two chunks).
             state = self.decoder.new_decode_state("__warmup__")
-            latents = torch.zeros(1, 16, self._frames_per_chunk, *self._latent_hw())
+            z_dim = int(self.vae.config.z_dim)
+            latents = torch.zeros(1, z_dim, self._frames_per_chunk, *self._latent_hw())
             for _ in range(2):
                 self.decoder.decode_chunk(latents.bfloat16(), state)
             state.release()

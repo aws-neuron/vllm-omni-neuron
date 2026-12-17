@@ -14,13 +14,20 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from diffusers import AutoencoderKLHunyuanVideo15
-from diffusers.models.autoencoders.autoencoder_kl_hunyuanvideo15 import HunyuanVideo15AttnBlock
+from diffusers.models.autoencoders.autoencoder_kl_hunyuanvideo15 import (
+    HunyuanVideo15AttnBlock,
+    HunyuanVideo15ResnetBlock,
+    HunyuanVideo15RMS_norm,
+)
 from diffusers.models.autoencoders.vae import DecoderOutput
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
     DistributedOperator,
@@ -29,6 +36,9 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     TileTask,
 )
 
+from vllm_omni_neuron import envs
+from vllm_omni_neuron.diffusion import ipc_compat
+from vllm_omni_neuron.diffusion.device import can_run_kernel
 from vllm_omni_neuron.diffusion.distributed.autoencoders.vae_executor import (
     NeuronDistributedVaeExecutor as _NeuronDistributedVaeExecutor,
 )
@@ -38,7 +48,15 @@ from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5.compile_utils import (
     compile_graph,
     compile_options,
 )
-from vllm_omni_neuron.lite_compat import is_lite_runtime
+from vllm_omni_neuron.kernels.hunyuan_video_1_5.nkilib.experimental.hunyuan_1_5.hunyuan_1_5_vae_channel_norm import (
+    channel_rms_norm_silu,
+)
+from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
+from vllm_omni_neuron.lite_compat import (
+    get_platform_family,
+    is_lite_runtime,
+    wrap_nki_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,38 +75,65 @@ _VAE_DECODE_VOLUME_CAP = 150_000
 # compiled) on any multi-tile grid.
 _VAE_TILE_LADDER = ((5, 0.2), (4, 0.25), (2, 0.5))
 
-# Ceiling latent tile and its overlap; select_vae_tile_config picks the effective tile.
-_VAE_TILE_LATENT, _VAE_TILE_OVERLAP = _VAE_TILE_LADDER[0]
+# Each tile decode has a large fixed cost, so on Trn2 a latent up to 480p's area (30x53 = 1590
+# cells; 720p's is 45x80 = 3600) and 121 frames (31 latent frames) decodes fastest in 7x7 tiles. On
+# Trn3 a 7x7 tile does not compile at that depth. Tune in the full pipeline: the standalone decode
+# fits larger tiles than fit beside the DiT.
+_VAE_SMALL_LATENT_TILE = 7
+_VAE_SMALL_LATENT_MAX_AREA = 2_000
+_VAE_SMALL_LATENT_MAX_FRAMES = 31
+
+# Ceiling latent tile and its overlap; _select_vae_tile_config picks the effective tile.
+_VAE_TILE_LATENT, _VAE_TILE_OVERLAP = _VAE_SMALL_LATENT_TILE, 1.0 / _VAE_SMALL_LATENT_TILE
 
 
-def select_vae_tile_config(
+def _detected_platform_family() -> str:
+    """Return this host's Neuron platform family (e.g. ``"trn2"``), or ``""`` if it cannot be
+    detected (e.g. on a CPU host or for an unknown target)."""
+    try:
+        return get_platform_family()
+    except (ImportError, RuntimeError):
+        return ""
+
+
+def _select_vae_tile_config(
     latent_frames: int,
     max_latent_tile: int = _VAE_TILE_LATENT,
-    latent_height: int | None = None,
-    latent_width: int | None = None,
+    *,
+    latent_height: int,
+    latent_width: int,
 ) -> tuple[int, float]:
-    """Return ``(latent_tile, overlap_factor)`` for a tile-parallel decode ``latent_frames`` deep.
+    """Return the square spatial tile size and overlap for a tile-parallel decode of a latent.
 
-    Picks the largest ladder tile within the voxel budget that does not exceed ``max_latent_tile``.
-    When both ``latent_height`` and ``latent_width`` are given, steps down one more ladder entry if
-    the latent volume exceeds the decode volume cap.
+    Adjacent tiles overlap by one latent cell. On Trn2, a small latent such as 480p up to 121 frames
+    takes 7x7 tiles. Otherwise, including where the platform cannot be detected, the tile is the
+    largest of 5, 4 and 2 that fits the per-tile memory budget at this depth, one size smaller for a
+    large video such as 720p 241 frames. The tile never exceeds ``max_latent_tile``.
 
     Args:
-        latent_frames: Latent temporal depth.
-        max_latent_tile: Upper bound on the chosen tile.
-        latent_height: Latent height; with ``latent_width``, enables the volume-cap step-down.
-        latent_width: Latent width; with ``latent_height``, enables the volume-cap step-down.
+        latent_frames: Latent temporal depth, in latent frames.
+        max_latent_tile: Largest allowed tile side, in latent cells.
+        latent_height: Latent height, in latent cells.
+        latent_width: Latent width, in latent cells.
 
     Returns:
-        ``(latent_tile, overlap_factor)``.
+        ``(latent_tile, overlap_factor)``: the tile side in latent cells, and the fraction of it
+        shared with the next tile.
 
     Raises:
-        ValueError: no ladder tile fits the voxel budget at this depth (``latent_frames`` above
-            ``_VAE_TILE_VOXEL_BUDGET / 4`` = 244), or ``max_latent_tile`` is
-            below the smallest rung.
+        ValueError: ``latent_frames`` is more than 244, or ``max_latent_tile`` is below 2.
     """
     # The device decode and the accuracy test's CPU reference both tile through here: tiling is not
     # reconstruction-invariant across tile sizes, so different tiles would mask the device error.
+    if (
+        max_latent_tile >= _VAE_SMALL_LATENT_TILE
+        and latent_height * latent_width <= _VAE_SMALL_LATENT_MAX_AREA
+        and latent_frames <= _VAE_SMALL_LATENT_MAX_FRAMES
+        # 7x7 does not compile on Trn3; any other or undetected platform takes the tiles that work
+        # on both.
+        and _detected_platform_family() == "trn2"
+    ):
+        return _VAE_SMALL_LATENT_TILE, 1.0 / _VAE_SMALL_LATENT_TILE
     latent_tile, overlap = next(
         (
             (n, o)
@@ -104,11 +149,7 @@ def select_vae_tile_config(
             f"{_VAE_TILE_VOXEL_BUDGET} latent voxels (configured tile {max_latent_tile})"
         )
 
-    if (
-        latent_height
-        and latent_width
-        and latent_height * latent_width * latent_frames > _VAE_DECODE_VOLUME_CAP
-    ):
+    if latent_height * latent_width * latent_frames > _VAE_DECODE_VOLUME_CAP:
         step_idx = next((i for i, (n, _) in enumerate(_VAE_TILE_LADDER) if n == latent_tile), 0)
         if step_idx + 1 < len(_VAE_TILE_LADDER):
             latent_tile, overlap = _VAE_TILE_LADDER[step_idx + 1]
@@ -132,6 +173,79 @@ class NeuronHunyuanVideo15AttnBlock(HunyuanVideo15AttnBlock):
         if batch_size is not None:
             mask = mask.unsqueeze(0).expand(batch_size, -1, -1)
         return mask
+
+
+# Built once at import: a launcher built inside a compiled forward does not survive the precompile
+# cache. The kernel launches at LNC 2 only. At another LNC (set explicitly, or defaulted to 1 by
+# newer vLLM Neuron) the module must still import, so the launcher then raises when called, as the
+# HunyuanVideo-1.5 transformer's do.
+try:
+    _channel_rms_norm_silu_launch = wrap_nki_kernel(channel_rms_norm_silu, supported_lnc=(2,))
+except ValueError as error:
+    _lnc_error = str(error)
+
+    def _channel_rms_norm_silu_launch(*args, **kwargs):
+        raise ValueError(f"The HunyuanVideo-1.5 VAE runs at LNC 2: {_lnc_error}")
+
+
+def _use_channel_norm_kernel(norm: HunyuanVideo15RMS_norm, x: torch.Tensor) -> bool:
+    """Return whether ``silu(norm(x))`` runs the NKI kernel, recording the decision.
+
+    Raises:
+        NkiKernelRequiredError: the torch fallback is chosen while
+            ``VLLM_OMNI_NEURON_REQUIRE_NKI_KERNELS`` is set.
+    """
+    channels = x.shape[1]
+    if not can_run_kernel(x):
+        return record_kernel_choice("hunyuan_vae_channel_norm", False, device_reason(x))
+    if not norm.channel_first or not (isinstance(norm.bias, float) and norm.bias == 0.0):
+        return record_kernel_choice(
+            "hunyuan_vae_channel_norm", False, "not a channel-first norm without bias"
+        )
+    if x.shape[0] != 1 or (channels > 128 and channels % 128):
+        return record_kernel_choice(
+            "hunyuan_vae_channel_norm",
+            False,
+            "batch is not 1, or more than 128 channels and not a multiple of 128",
+        )
+    return record_kernel_choice("hunyuan_vae_channel_norm", True, "eligible")
+
+
+def channel_norm_silu(norm: HunyuanVideo15RMS_norm, x: torch.Tensor) -> torch.Tensor:
+    """Return ``silu(norm(x))``, through the NKI kernel if eligible.
+
+    The kernel rounds to ``x``'s dtype once, the torch path after each op, so the two differ in the
+    last bits.
+
+    Args:
+        norm: The RMS norm to apply.
+        x: Activations ``[B, C, T, H, W]``.
+
+    Returns:
+        ``silu(norm(x))``, with the shape and dtype of ``x``.
+    """
+    if not _use_channel_norm_kernel(norm, x):
+        return F.silu(norm(x))
+    channels = x.shape[1]
+    out = _channel_rms_norm_silu_launch(x.reshape(channels, -1), norm.gamma.reshape(channels, 1))
+    return out.reshape(x.shape)
+
+
+class NeuronHunyuanVideo15ResnetBlock(HunyuanVideo15ResnetBlock):
+    """diffusers' resnet block with each RMS norm + SiLU pair run by :func:`channel_norm_silu`.
+
+    On CPU, or with an activation other than SiLU, it runs diffusers' forward unchanged.
+    """
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.device.type == "cpu" or not isinstance(self.nonlinearity, nn.SiLU):
+            return super().forward(hidden_states)
+        residual = hidden_states
+        hidden_states = self.conv1(channel_norm_silu(self.norm1, hidden_states))
+        hidden_states = self.conv2(channel_norm_silu(self.norm2, hidden_states))
+        if self.conv_shortcut is not None:
+            residual = self.conv_shortcut(residual)
+        return hidden_states + residual
 
 
 def _vae_compiler_args() -> tuple[str, ...]:
@@ -210,11 +324,273 @@ class RegionalDecoder(nn.Module):
         return x
 
 
+# Name prefix of the tile gather files in ipc_compat.SHM_DIR (see ipc_compat.segment_name).
+_GATHER_FILE_PREFIX = "hunyuan_vae_tiles_"
+
+
+def _host_threads() -> int:
+    """Return the number of host threads rank 0 uses to read the gather files and blend."""
+    # More than rank 0's share of the cores: the other ranks are idle until it finishes.
+    return min(16, len(os.sched_getaffinity(0)))
+
+
+def _unlink_quietly(path: str) -> None:
+    """Remove ``path``, ignoring any ``OSError`` (e.g. it is already gone)."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _crossfade_overlap(
+    previous: torch.Tensor, tile: torch.Tensor, overlap: int, dim: int
+) -> torch.Tensor:
+    """Crossfade the overlap between two adjacent decoded tiles into ``tile``, in place.
+
+    Across the overlap, the weight of ``previous`` falls linearly from 1 towards 0 and that of
+    ``tile`` rises from 0 towards 1. Matches diffusers' ``blend_v`` / ``blend_h`` bit for bit.
+
+    Args:
+        previous: The neighbouring tile: the one above for ``dim=-2``, to the left for ``dim=-1``.
+        tile: The tile to blend into; its leading ``overlap`` along ``dim`` is modified in place.
+        overlap: Length of the overlap along ``dim`` (pixels, for decoded tiles), clipped to both
+            tiles' sizes; 0 leaves ``tile`` unchanged.
+        dim: ``-2`` to blend along height, ``-1`` along width.
+
+    Returns:
+        ``tile``.
+    """
+    overlap = min(previous.shape[dim], tile.shape[dim], overlap)
+    if overlap <= 0:
+        return tile
+    # (1 - y/overlap, y/overlap), y < overlap: the fp32 weights diffusers' scalar loop uses.
+    shape = [1] * tile.ndim
+    shape[dim] = overlap
+    ramp = (torch.arange(overlap, dtype=torch.float64) / overlap).view(shape)
+    previous_weight, tile_weight = (1 - ramp).float(), ramp.float()
+    previous_tail = previous.narrow(dim, previous.shape[dim] - overlap, overlap)
+    tile_head = tile.narrow(dim, 0, overlap)
+    # Each product is rounded to the tile dtype before the add, as diffusers' reduced-precision
+    # scalar multiply does; that rounding order keeps the result bit-identical.
+    blended = (previous_tail.float() * previous_weight).to(tile.dtype) + (
+        tile_head.float() * tile_weight
+    ).to(tile.dtype)
+    tile_head.copy_(blended)
+    return tile
+
+
+def merge_tiles_on_host(
+    tiles: dict[tuple[int, int], torch.Tensor], grid_shape: tuple[int, int], tile_spec: dict
+) -> torch.Tensor:
+    """Stitch the decoded tiles of one decode into the full frames, on the host.
+
+    Matches diffusers' ``tiled_decode`` (and the device blend), without its clamp.
+
+    Args:
+        tiles: ``(row, col) -> [B, 3, T, H, W]`` full-size decoded tile on the host, for every grid
+            cell; blended in place.
+        grid_shape: ``(rows, cols)`` of the tile grid.
+        tile_spec: ``GridSpec.tile_spec`` from :meth:`NeuronAutoencoderKLHunyuan.tile_split`; its
+            sizes are in pixels.
+
+    Returns:
+        The frames ``[B, 3, T, want_h, want_w]``.
+    """
+    rows, cols = grid_shape
+    full_height, full_width = tile_spec["want_h"], tile_spec["want_w"]
+    stride_height, stride_width = tile_spec["stride_h"], tile_spec["stride_w"]
+    crop_tops, crop_lefts = tile_spec["crop_tops"], tile_spec["crop_lefts"]
+    first = tiles[(0, 0)]
+    tile_height, tile_width = first.shape[-2:]
+    heights = [min(tile_height, full_height - row * stride_height) for row in range(rows)]
+    widths = [min(tile_width, full_width - col * stride_width) for col in range(cols)]
+    # Each tile keeps one stride of output, except the last row and column, which keep the rest.
+    kept_heights = [stride_height] * (rows - 1) + [heights[-1]]
+    kept_widths = [stride_width] * (cols - 1) + [widths[-1]]
+    frames = torch.empty((*first.shape[:-2], full_height, full_width), dtype=first.dtype)
+    blended = {}
+    threads = torch.get_num_threads()
+    torch.set_num_threads(max(threads, _host_threads()))
+    try:
+        top = 0
+        for row in range(rows):
+            left = 0
+            for col in range(cols):
+                crop_top, crop_left = crop_tops[row], crop_lefts[col]
+                tile = tiles[(row, col)][
+                    ...,
+                    crop_top : crop_top + heights[row],
+                    crop_left : crop_left + widths[col],
+                ]
+                if row > 0:
+                    tile = _crossfade_overlap(
+                        blended[(row - 1, col)], tile, tile_spec["blend_h"], dim=-2
+                    )
+                if col > 0:
+                    tile = _crossfade_overlap(
+                        blended[(row, col - 1)], tile, tile_spec["blend_w"], dim=-1
+                    )
+                blended[(row, col)] = tile
+                frames[..., top : top + kept_heights[row], left : left + kept_widths[col]] = tile[
+                    ..., : kept_heights[row], : kept_widths[col]
+                ]
+                left += kept_widths[col]
+            top += kept_heights[row]
+    finally:
+        torch.set_num_threads(threads)
+    return frames
+
+
 # A subclass, so ``vae_executor.py`` stays unchanged: its source lines key the compile cache of the VAE
 # graphs it traces for the other pipelines.
 class NeuronDistributedVaeExecutor(_NeuronDistributedVaeExecutor):
     """``vae_executor.py``'s Lite VAE executor with ``hunyuan_vae_*`` device graphs that carry the
-    decoder's flags."""
+    decoder's flags, and a tile gather through host shared memory when every rank is on one host."""
+
+    def __init__(self):
+        super().__init__()
+        self._host_gather_stem: str | None = None
+        self._host_gather_count = 0
+        self._local_tile_count = 0
+
+    @property
+    def local_tile_count(self) -> int:
+        """The number of tiles this rank packed for the last decode."""
+        return self._local_tile_count
+
+    def _any_rank(self, flag: bool) -> bool:
+        """Return, on every rank, whether ``flag`` is true on any rank. Collective, so it is also a
+        barrier."""
+        value = torch.tensor([int(flag)], dtype=torch.int32)
+        dist.all_reduce(value, op=dist.ReduceOp.MAX, group=self._error_group)
+        return bool(value.item())
+
+    def _host_gather_file_stem(self) -> str:
+        """Return the name stem of this executor's gather files, the same on every rank.
+
+        Collective on the first call, on which rank 0 also removes gather files left by stopped
+        processes.
+        """
+        if self._host_gather_stem is not None:
+            return self._host_gather_stem
+        # Every rank takes rank 0's token and PID, assuming the ranks share rank 0's /dev/shm (one
+        # host; the text encoder also stages its checkpoint there for all of them). Where one does
+        # not, rank 0 cannot find its file and that call gathers on device.
+        info = torch.tensor([secrets.randbits(48), os.getpid()], dtype=torch.int64)
+        dist.broadcast(info, group_src=0, group=self._error_group)
+        token, rank0_pid = info.tolist()
+        # Named after rank 0's process, so remove_stale_segments deletes the files once it stops.
+        self._host_gather_stem = ipc_compat.segment_name(
+            _GATHER_FILE_PREFIX, rank0_pid, f"{token:x}"
+        )
+        if self.rank == 0:
+            # Rank 0 runs this alone, between collectives: an error must not stop it.
+            try:
+                removed = ipc_compat.remove_stale_segments((_GATHER_FILE_PREFIX,))
+            except Exception as error:
+                logger.warning("VAE tile gather could not remove stale /dev/shm files: %s", error)
+            else:
+                if removed:
+                    logger.info("VAE tile gather removed %d stale /dev/shm files", len(removed))
+        return self._host_gather_stem
+
+    def gather_tiles_to_host(
+        self,
+        local_tile_tensor: torch.Tensor,
+        tile_count: int,
+        rank_tile_counts: list[int] | None = None,
+    ) -> tuple[list[torch.Tensor | None] | None, bool]:
+        """Gather every rank's tiles to rank 0's host through /dev/shm. Collective.
+
+        Every rank returns ``(None, False)``, and the caller gathers on device, with a single rank,
+        with ``VLLM_OMNI_NEURON_HY_VAE_HOST_GATHER=0`` on any rank, or with too little free /dev/shm
+        or a failure on any rank. A failure falls back for that call only.
+
+        Args:
+            local_tile_tensor: This rank's packed tiles ``[slots, ...]`` on device, tiles first.
+            tile_count: The number of this rank's tiles; the slots after them are padding.
+            rank_tile_counts: On rank 0, every rank's ``tile_count``; None elsewhere.
+
+        Returns:
+            ``(stacks, True)`` on success, where on rank 0 ``stacks[rank]`` is that rank's tiles on
+            the host as a ``[tile_count, ...]`` stack (None for a rank without tiles) and elsewhere
+            ``stacks`` is None; or ``(None, False)`` on every rank.
+        """
+        if self.world_size == 1:
+            return None, False
+        run = self._host_gather_file_stem()
+        nbytes = local_tile_tensor.numel() * local_tile_tensor.element_size()
+        # Rank 0 holds every other rank's file at once before removing them; keep 2x headroom.
+        free = ipc_compat.shm_free_bytes()
+        # One collective decision, so a rank that turned the host path off cannot desync the others.
+        if self._any_rank(
+            not envs.VLLM_OMNI_NEURON_HY_VAE_HOST_GATHER
+            or free is None
+            or free < 2 * (self.world_size - 1) * nbytes
+        ):
+            return None, False
+        # A fresh name per call: no call can meet a file an earlier one failed to remove.
+        self._host_gather_count += 1
+        base = os.path.join(ipc_compat.SHM_DIR, f"{run}_{self._host_gather_count}")
+        own_file = f"{base}_{self.rank}"
+        host_stack = None
+        failed = created = False
+        try:  # Any failure must still reach the collective below.
+            # Padding slots are not sent; a rank without tiles sends nothing.
+            if tile_count:
+                # A compiled-graph output is contiguous; the copy waits for the graph to finish.
+                host_stack = local_tile_tensor.cpu()[:tile_count]
+            if self.rank != 0 and host_stack is not None:
+                with open(own_file, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+                    created = True
+                    f.write(host_stack.reshape(-1).view(torch.uint8).numpy())
+        except Exception as error:
+            logger.warning("VAE host tile gather write failed on rank %d: %s", self.rank, error)
+            failed = True
+        # Also the barrier: it returns only once every rank has written its file.
+        if self._any_rank(failed):
+            if created:
+                _unlink_quietly(own_file)
+            return None, False
+
+        stacks = None
+        if self.rank == 0:
+            slot_shape = tuple(local_tile_tensor.shape[1:])
+            slot_bytes = nbytes // local_tile_tensor.shape[0]
+
+            def read(rank):
+                # Read into private memory: the merge touches every byte, and a mapped file would
+                # fault on each page.
+                path = f"{base}_{rank}"
+                count = rank_tile_counts[rank]
+                try:
+                    stack = torch.empty((count, *slot_shape), dtype=local_tile_tensor.dtype)
+                    with open(path, "rb") as f:
+                        read_bytes = f.readinto(stack.reshape(-1).view(torch.uint8).numpy())
+                finally:
+                    _unlink_quietly(path)
+                if read_bytes != count * slot_bytes:
+                    raise RuntimeError(
+                        f"read {read_bytes} of {count * slot_bytes} bytes from {path}"
+                    )
+                return stack
+
+            try:
+                senders = [rank for rank in range(1, self.world_size) if rank_tile_counts[rank]]
+                workers = max(1, min(_host_threads(), len(senders)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    received = dict(zip(senders, pool.map(read, senders)))
+                stacks = [host_stack, *(received.get(r) for r in range(1, self.world_size))]
+            except Exception as error:
+                # E.g. a rank whose /dev/shm rank 0 does not share: its file is missing here.
+                logger.warning("VAE host tile gather read failed on rank 0: %s", error)
+        # The other ranks wait here for rank 0's reads, so a failed read falls back on every rank.
+        if self._any_rank(self.rank == 0 and stacks is None):
+            # Rank 0 may not have removed every file; each rank removes its own.
+            if created:
+                _unlink_quietly(own_file)
+            return None, False
+        return stacks, True
 
     def _compile_device_graph(self, name, key, fn):
         """Return the cached fixed-shape payload graph ``hunyuan_vae_{name}`` for ``key``, compiling
@@ -247,9 +623,14 @@ class NeuronDistributedVaeExecutor(_NeuronDistributedVaeExecutor):
         return self._compiled_device_gather
 
     def _pack_local_tiles(self, local_results, global_padding_shape, grid_spec, device, dtype):
-        """The base pack, except that under Lite a rank with no tiles sends an uninitialised payload."""
-        # Its meta rows are all -1, so the merge skips its slots; the base's torch.zeros would fill through
-        # Lite's CPU fallback. Only geometries with fewer tiles than ranks reach it.
+        """Pack this rank's tiles as the base does, and record their count for the host gather.
+
+        Under Lite, a rank without tiles sends an uninitialised payload.
+        """
+        self._local_tile_count = len(local_results)
+        # A rank without tiles: its meta rows are all -1, so the merge skips its slots; the base's
+        # torch.zeros would fill through Lite's CPU fallback. Only geometries with fewer tiles than
+        # ranks reach it.
         if local_results or not is_lite_runtime() or torch.device(device).type == "cpu":
             return super()._pack_local_tiles(
                 local_results, global_padding_shape, grid_spec, device, dtype
@@ -275,7 +656,7 @@ class NeuronAutoencoderKLHunyuan(AutoencoderKLHunyuanVideo15, DistributedVaeMixi
     # ------------------------------------------------------------------
     def configure_tiling(self) -> None:
         """Enable spatial tiling with ``_VAE_TILE_LATENT`` as the tile ceiling; the tile-parallel decode
-        picks the actual tile per call with ``select_vae_tile_config``."""
+        picks the actual tile per call with ``_select_vae_tile_config``."""
         n, overlap = _VAE_TILE_LATENT, _VAE_TILE_OVERLAP
         spatial = self.spatial_compression_ratio
         self.enable_tiling(
@@ -290,6 +671,7 @@ class NeuronAutoencoderKLHunyuan(AutoencoderKLHunyuanVideo15, DistributedVaeMixi
     def compile_decoder(self, mode: str = "on") -> None:
         """``torch.compile`` the decoder in place; a no-op once compiled.
 
+        Also swaps the decoder's attention and resnet blocks for this module's Neuron versions.
         Under Lite the first tile-parallel decode calls it with ``"regional_fullgraph"`` if it has
         not run.
 
@@ -315,6 +697,8 @@ class NeuronAutoencoderKLHunyuan(AutoencoderKLHunyuanVideo15, DistributedVaeMixi
         for module in self.decoder.modules():
             if type(module) is HunyuanVideo15AttnBlock:
                 module.__class__ = NeuronHunyuanVideo15AttnBlock
+            elif type(module) is HunyuanVideo15ResnetBlock:
+                module.__class__ = NeuronHunyuanVideo15ResnetBlock
             # diffusers stores e.g. HunyuanVideo15Upsample.add_temporal_upsample as a numpy bool (an
             # np.log2 comparison); Dynamo treats branching on it as data-dependent, which fullgraph
             # does not allow. Python scalars branch identically.
@@ -340,18 +724,13 @@ class NeuronAutoencoderKLHunyuan(AutoencoderKLHunyuanVideo15, DistributedVaeMixi
 
     # ------------------------------------------------------------------
     def _should_tile_parallel_decode(self) -> bool:
-        """Whether to distribute tiles across ranks: True only on a device with more than one rank."""
+        """Whether to distribute tiles across ranks: True with more than one rank."""
         # Re-assert tiling: vllm_omni's initialize_model assigns vae.use_tiling from the engine
         # config after construction, and tile_split needs the tile_latent_min_height that
         # configure_tiling passes to enable_tiling.
         if not getattr(self, "use_tiling", False):
             self.configure_tiling()
-        return (
-            self.device.type != "cpu"
-            and dist.is_available()
-            and dist.is_initialized()
-            and dist.get_world_size() > 1
-        )
+        return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
 
     # ------------------------------------------------------------------
     def init_distributed(self) -> None:
@@ -373,7 +752,7 @@ class NeuronAutoencoderKLHunyuan(AutoencoderKLHunyuanVideo15, DistributedVaeMixi
         """
         _b, _c, latent_frames, height, width = z.shape
         spatial = self.spatial_compression_ratio
-        latent_tile, overlap = select_vae_tile_config(
+        latent_tile, overlap = _select_vae_tile_config(
             latent_frames,
             int(self.tile_latent_min_height),
             latent_height=height,
@@ -446,14 +825,38 @@ class NeuronAutoencoderKLHunyuan(AutoencoderKLHunyuanVideo15, DistributedVaeMixi
         grid_spec: GridSpec,
         tid_coord_map: dict,
     ) -> torch.Tensor | None:
-        """Gather the decoded tiles and blend them on device as diffusers' ``tiled_decode`` does,
-        without a clamp. Collective: every rank must call it.
+        """Gather the decoded tiles to rank 0 and blend them as diffusers' ``tiled_decode`` does.
+        Collective: every rank must call it.
+
+        The tiles go to rank 0's host through shared memory and are blended there; where that fails
+        (e.g. ranks on different hosts), they are gathered and blended on device. The output is not
+        clamped.
+
+        Args:
+            local_tile_tensor: This rank's packed decoded tiles on device.
+            meta_gather: On rank 0, every rank's tile metadata (a negative tile id marks a padding
+                slot); None elsewhere.
+            grid_spec: The grid from :meth:`tile_split`.
+            tid_coord_map: Tile id to ``(row, col)`` grid coordinate.
 
         Returns:
             The frames on rank 0, else None.
         """
         tile_spec = grid_spec.tile_spec
-        return self.distributed_executor.gather_and_blend_tiles(
+        executor = self.distributed_executor
+        rank_tile_counts = None
+        if meta_gather is not None:  # rank 0; a negative tile id marks a padding slot
+            rank_tile_counts = [int((meta[:, 0] >= 0).sum()) for meta in meta_gather]
+        stacks, gathered = executor.gather_tiles_to_host(
+            local_tile_tensor, executor.local_tile_count, rank_tile_counts
+        )
+        if gathered:
+            if executor.rank != 0:
+                return None
+            coord_index = executor._build_coord_index(meta_gather, grid_spec, tid_coord_map)
+            tiles = {coord: stacks[rank][slot] for coord, (rank, slot) in coord_index.items()}
+            return merge_tiles_on_host(tiles, grid_spec.grid_shape, tile_spec)
+        return executor.gather_and_blend_tiles(
             local_tile_tensor,
             meta_gather,
             grid_spec,

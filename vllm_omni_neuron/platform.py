@@ -18,6 +18,8 @@ from vllm_omni_neuron.lite_compat import (
     is_trn3_platform,
 )
 
+_CPU_COMPILE_PHYSICAL_CORES = 128
+
 
 class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
     """vllm-omni platform for AWS Neuron (Trainium/Inferentia) hardware."""
@@ -97,8 +99,6 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
 
     @classmethod
     def get_device_count(cls) -> int:
-        if envs.VLLM_NEURON_CPU_MODE:
-            return 0
         # Count the devices visible to this process, as CUDA does under
         # CUDA_VISIBLE_DEVICES. vllm-omni calls this at import time
         # (``vllm_omni.diffusion.envs.PACKAGES_CHECKER``) in every process: the
@@ -112,6 +112,13 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
             scoped = os.environ.get(env_var)
             if scoped:
                 return len(cls._expand_device_ranges(scoped).split(","))
+        if envs.VLLM_NEURON_CPU_MODE:
+            return 0
+        if envs.VLLM_NEURON_CPU_COMPILE:
+            # No cores to count: assume a 48xlarge host (128 physical cores) at this LNC.
+            from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+            return _CPU_COMPILE_PHYSICAL_CORES // get_logical_nc_config()
         if is_lite_runtime():
             return lite_device_count()
         # Nothing scoped this process, so the count has to come from the runtime.

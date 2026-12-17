@@ -125,6 +125,14 @@ class WanStreamingEncodeState(_WanCausalCacheState):
     """
 
     frames_encoded: int = 0
+    # Spatially-sharded encode of all-zero frames (SpatialShardedWanEncoder.encode_chunk with
+    # zeros=True): the zero frames encoded since the last nonzero one, and the encoder block
+    # outputs that no longer depend on the input, keyed by block index.
+    zero_run: int = 0
+    steady_outputs: dict[int, torch.Tensor] = field(default_factory=dict)
+
+    def _tensors(self) -> list[torch.Tensor]:
+        return super()._tensors() + list(self.steady_outputs.values())
 
     @property
     def started(self) -> bool:
@@ -136,5 +144,7 @@ class WanStreamingEncodeState(_WanCausalCacheState):
         self.feat_map = None
         self.spatial_shape = None
         self.frames_encoded = 0
+        self.zero_run = 0
+        self.steady_outputs = {}
         self.chunks_done = 0
         self.chunk_seconds = []

@@ -13,6 +13,7 @@ Supported parallelism: TP, CP (context parallelism via vllm-omni sequence_parall
 import logging
 import math
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from typing import Any
@@ -29,6 +30,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
+from vllm.distributed.utils import get_pp_indices
+from vllm.model_executor.models.utils import PPMissingLayer
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
@@ -36,6 +39,10 @@ from vllm_neuron.utils.weight_loader import (
     get_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
+)
+from vllm_omni.diffusion.distributed.parallel_state import (
+    get_pipeline_parallel_rank,
+    get_pipeline_parallel_world_size,
 )
 
 # Upstream calls the context-parallel group its "sequence-parallel" group; we
@@ -93,8 +100,45 @@ from vllm_omni_neuron.diffusion.quantization.dequant_loaders import (
     dequant_transposed_sharded_weight_loader,
 )
 from vllm_omni_neuron.kernels.kernel_choice import device_reason, record_kernel_choice
+from vllm_omni_neuron.kernels.wan2_2 import qkv_shim as _qkv_shim
+from vllm_omni_neuron.lite_compat import wrap_nki_kernel
 
 logger = logging.getLogger(__name__)
+
+# The BF16 QKV shim at the configured LNC (1 or 2). The kernel splits the tokens over its SPMD
+# grid, so one program at LNC 1 runs it over all of the tokens. Wrapped once, at import (see the
+# launcher note in cp_attention.py). The vendored folder imports only the kernel stack, so the
+# launcher lives here and not in the shim.
+_bf16_qkv_launch = wrap_nki_kernel(_qkv_shim.torch_compatible_bf16_qkv, supported_lnc=(1, 2))
+
+
+def _load_adaln_kernel():
+    """Wan2.2's vendored ``adaln_quant`` module, for ``adaln_modulate``.
+
+    The bridge calls this on its kernel path only, so the import stays lazy.
+    """
+    from vllm_omni_neuron.kernels.wan2_2.nkilib.experimental.norm import adaln_quant
+
+    return adaln_quant
+
+
+def _load_ring_kernel():
+    """Wan2.2's vendored ``ring_attention_const_max_fwd`` module, for ``cp_self_attention``.
+
+    The bridge calls this on its ring path only, so the import stays lazy.
+    """
+    from vllm_omni_neuron.kernels.wan2_2.nkilib.experimental.attention import (
+        ring_attention_const_max_fwd,
+    )
+
+    return ring_attention_const_max_fwd
+
+
+def _load_qkv_kernel():
+    """Wan2.2's vendored ``qkv_shim`` module, for ``row_mx_qkv_proj``."""
+    from vllm_omni_neuron.kernels.wan2_2 import qkv_shim
+
+    return qkv_shim
 
 
 # ===================================================================
@@ -155,6 +199,29 @@ def _validate_native_fp8_platform(native_fp8_modules: frozenset[str]) -> None:
             f"native ROW_MX kernels require Trn3, got platform target {target!r}; "
             "use modules_to_not_convert=['attn1', 'attn2', 'ffn'] for CPU dequantization"
         )
+
+
+_BLOCK_KEY_PREFIX = re.compile(r"^blocks\.(\d+)\.")
+
+
+def _shift_block_checkpoint_keys(
+    mappings: dict[str, str | list[str]], param_names: list[str], start_layer: int
+) -> dict[str, str | list[str]]:
+    """Point stage-local ``blocks.{j}`` parameters at the global ``blocks.{start_layer + j}`` keys.
+
+    A pipeline-parallel stage numbers its blocks from 0; the checkpoint numbers them globally.
+    """
+    if start_layer == 0:
+        return mappings
+
+    def shift(key: str) -> str:
+        return _BLOCK_KEY_PREFIX.sub(lambda m: f"blocks.{int(m[1]) + start_layer}.", key)
+
+    shifted: dict[str, str | list[str]] = {}
+    for name in param_names:
+        sources = mappings.get(name, name)
+        shifted[name] = [shift(k) for k in sources] if isinstance(sources, list) else shift(sources)
+    return shifted
 
 
 def _shard_rope_freqs(freqs: torch.Tensor, lane: int, group: GroupCoordinator) -> torch.Tensor:
@@ -279,13 +346,12 @@ def _wan_bf16_fused_qkv(
     ``cos_cache`` / ``sin_cache`` are the rotate-half ``[B, S, head_dim]`` tables. The kernel runs
     at LNC 1 or LNC 2.
     """
-    from vllm_omni_neuron.kernels.nkilib.core.utils.common_types import (
+    from vllm_omni_neuron.kernels.wan2_2.nkilib.core.utils.common_types import (
         NormType,
         QKVOutputLayout,
     )
-    from vllm_omni_neuron.kernels.qkv_shim import bf16_qkv_launch
 
-    return bf16_qkv_launch(
+    return _bf16_qkv_launch(
         hidden=hidden,
         qkv_weights=weight,
         bias=bias,
@@ -510,6 +576,10 @@ class WanSelfAttention(nn.Module):
             self.cp_size,
             self.cp_group,
             self.cp_replica_groups,
+            # One joint K|V collective permute per ring step instead of separate K and V permutes:
+            # half the permutes, so at most two in flight per core. Measured perf-neutral at 720p.
+            fuse_kv_permute=True,
+            load_kernel=_load_ring_kernel,
         )
 
         # cp_self_attention returns d-major [B, N, D, S] — already the o-proj layout.
@@ -953,6 +1023,7 @@ class WanTransformerBlock(nn.Module):
             eps=self.norm1.eps,
             norm_type="layer_norm",
             quant=self._attn1_quant,
+            load_kernel=_load_adaln_kernel,
         )
         attn1_out = self.attn1(norm_h, rotary_emb)
 
@@ -977,6 +1048,7 @@ class WanTransformerBlock(nn.Module):
             quant=self._attn2_quant,
             residual=hidden_states,
             gate=gate_msa,
+            load_kernel=_load_adaln_kernel,
         )
         cache_start = self.cross_attention_kv_cache_index
         attn2_out = self.attn2(
@@ -995,6 +1067,7 @@ class WanTransformerBlock(nn.Module):
             quant=self._ffn_quant,
             residual=hidden_states,
             gate=None,
+            load_kernel=_load_adaln_kernel,
         )
         # add3 (FFN gated residual) stays in framework: fusing it would cross the block boundary
         # into the next norm1 and break cache_dit's single-tensor block-output contract.
@@ -1016,6 +1089,10 @@ class WanTransformer3DModel(nn.Module):
     the patch sequence is split across CP ranks before the transformer blocks
     and gathered back after. Each self-attention layer AllGathers K/V internally
     so local Q attends to the full sequence.
+
+    A pipeline-parallel stage builds its own blocks, the condition embedder and RoPE, which
+    every stage's blocks read. The patch embedding exists only on the first stage, and the
+    output norm, projection and ``scale_shift_table`` only on the last.
     """
 
     def __init__(
@@ -1093,6 +1170,13 @@ class WanTransformer3DModel(nn.Module):
         self.sp_enabled = bool(tp_sequence_parallel) and self.tp_size > 1
         self.tp_group = get_tp_group() if self.sp_enabled else None
 
+        pp_size = get_pipeline_parallel_world_size()
+        pp_rank = get_pipeline_parallel_rank()
+        self.is_first_pp_stage = pp_rank == 0
+        self.is_last_pp_stage = pp_rank == pp_size - 1
+        self.start_layer, end_layer = get_pp_indices(num_layers, pp_rank, pp_size)
+        self.num_local_layers = end_layer - self.start_layer
+
         # Make the TP/CP groups resolvable to their full replica-group partitions
         # so the torch-native Neuron backend can legalize collectives for SPMD
         # compilation (otherwise: "replica id #N not seen in replica groups").
@@ -1102,8 +1186,10 @@ class WanTransformer3DModel(nn.Module):
         )
 
         self.rope = WanRotaryPosEmbed(attention_head_dim, patch_size, rope_max_seq_len)
-        self.patch_embedding = nn.Conv3d(
-            in_channels, inner_dim, kernel_size=patch_size, stride=patch_size
+        self.patch_embedding = (
+            nn.Conv3d(in_channels, inner_dim, kernel_size=patch_size, stride=patch_size)
+            if self.is_first_pp_stage
+            else PPMissingLayer()
         )
         self.condition_embedder = WanTimeTextImageEmbedding(
             dim=inner_dim,
@@ -1127,7 +1213,7 @@ class WanTransformer3DModel(nn.Module):
                     modules_to_not_convert=self._modules_to_not_convert,
                     tp_sequence_parallel=tp_sequence_parallel,
                 )
-                for _ in range(num_layers)
+                for _ in range(self.num_local_layers)
             ]
         )
         # Keep non-registering references to the real blocks for K/V prefill and
@@ -1143,13 +1229,29 @@ class WanTransformer3DModel(nn.Module):
             cache_index += block.attn2.kv_cache_size
         self.cross_attention_kv_cache_size = cache_index
 
-        self.norm_out = FP32LayerNorm(inner_dim, eps, elementwise_affine=False)
-        self.proj_out = nn.Linear(inner_dim, out_channels * math.prod(patch_size))
-        self.scale_shift_table = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim**0.5)
+        if self.is_last_pp_stage:
+            self.norm_out = FP32LayerNorm(inner_dim, eps, elementwise_affine=False)
+            self.proj_out = nn.Linear(inner_dim, out_channels * math.prod(patch_size))
+            self.scale_shift_table = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim**0.5)
+        else:
+            self.norm_out, self.proj_out = PPMissingLayer(), PPMissingLayer()
+            self.register_parameter("scale_shift_table", None)
+        self._pp_missing_parameters = frozenset(
+            name
+            for name, built in (
+                ("patch_embedding.weight", self.is_first_pp_stage),
+                ("patch_embedding.bias", self.is_first_pp_stage),
+                ("proj_out.weight", self.is_last_pp_stage),
+                ("proj_out.bias", self.is_last_pp_stage),
+                ("scale_shift_table", self.is_last_pp_stage),
+            )
+            if not built
+        )
 
     @property
     def dtype(self) -> torch.dtype:
-        return self.patch_embedding.weight.dtype
+        """Return the dtype of the text embedder, which every pipeline-parallel stage builds."""
+        return self.condition_embedder.text_embedder.linear_1.weight.dtype
 
     @staticmethod
     def _concat_encoder_context(
@@ -1252,8 +1354,16 @@ class WanTransformer3DModel(nn.Module):
         attention_kwargs: dict[str, Any] | None = None,
         cross_attention_kv_cache: tuple[torch.Tensor, ...] | None = None,
         _return_cross_attention_kv_cache: bool = False,
+        pp_hidden_states: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | Transformer2DModelOutput:
+        """Run this pipeline-parallel stage's blocks.
+
+        Args:
+            pp_hidden_states: Block input received from the previous PP stage; ``hidden_states``
+                then supplies only the latent shape. A non-last stage returns its block output
+                in place of the noise prediction.
+        """
         if getattr(self, "_lite_cache_dit_enabled", False):
             return self._forward_lite_cache_dit(
                 hidden_states,
@@ -1273,13 +1383,15 @@ class WanTransformer3DModel(nn.Module):
         post_patch_height = height // p_h
         post_patch_width = width // p_w
         rotary_emb = self.rope(hidden_states)
-        if self.cp_size > 1:
-            S = post_patch_num_frames * post_patch_height * post_patch_width
-            if S % self.cp_size != 0:
-                raise ValueError(
-                    f"Sequence length {S} is not divisible by cp_size {self.cp_size}. "
-                    f"Choose a resolution/frame count that yields a divisible patch sequence length."
-                )
+        S = post_patch_num_frames * post_patch_height * post_patch_width
+        if self.cp_size > 1 and S % self.cp_size != 0:
+            raise ValueError(
+                f"Sequence length {S} is not divisible by cp_size {self.cp_size}. "
+                f"Choose a resolution/frame count that yields a divisible patch sequence length."
+            )
+        if pp_hidden_states is not None:
+            hidden_states = pp_hidden_states
+        elif self.cp_size > 1:
             # >>> CP: each rank embeds only its own share of the sequence <<<
             hidden_states = self._patch_embed_local_tokens(hidden_states)
         else:
@@ -1309,13 +1421,14 @@ class WanTransformer3DModel(nn.Module):
             rotary_emb = (freqs_cos, freqs_sin)
 
         if self.sp_enabled:
-            S_cp = hidden_states.shape[1]
+            S_cp = S // self.cp_size
             S_cp_padded = sp_padded_len(S_cp, self.tp_size)
             for block in self._wan_blocks:
                 block.set_sp_lengths(S_cp, S_cp_padded)
-            if S_cp_padded > S_cp:
-                hidden_states = F.pad(hidden_states, (0, 0, 0, S_cp_padded - S_cp))
-            hidden_states = shard_select(hidden_states, 1, self.tp_group)
+            if pp_hidden_states is None:
+                if S_cp_padded > S_cp:
+                    hidden_states = F.pad(hidden_states, (0, 0, 0, S_cp_padded - S_cp))
+                hidden_states = shard_select(hidden_states, 1, self.tp_group)
 
         # The cache-generating first-step graph enters with no K/V and returns the
         # projections it creates. The steady-state graph enters with that cache and
@@ -1340,6 +1453,11 @@ class WanTransformer3DModel(nn.Module):
                 rotary_emb,
                 cross_attention_kv_cache=cross_attention_kv_cache,
             )
+
+        if not self.is_last_pp_stage:
+            if _return_cross_attention_kv_cache:
+                return (hidden_states, *cross_attention_kv_cache)
+            return (hidden_states,)
 
         if self.sp_enabled:
             hidden_states = sp_all_gather_seq(
@@ -1380,6 +1498,11 @@ class WanTransformer3DModel(nn.Module):
 
     def configure_lite_cache_dit(self, cached_blocks, model_name: str) -> None:
         """Configure Cache-DiT state for explicit Lite fullgraph regions."""
+        if not (self.is_first_pp_stage and self.is_last_pp_stage):
+            raise NotImplementedError(
+                "Cache-DiT does not support pipeline parallelism. "
+                "Set pipeline_parallel_size to 1 or disable the cache backend."
+            )
         self.blocks = cached_blocks.transformer_blocks
         self._wan_blocks = tuple(self.blocks)
         cache_index = 0
@@ -1798,7 +1921,7 @@ class WanTransformer3DModel(nn.Module):
 
         # Build explicit mappings (model param name -> checkpoint key(s))
         mappings: dict[str, str | list[str]] = {}
-        for i in range(self.config.num_layers):
+        for i in range(self.num_local_layers):
             # Self-attention: fused QKV
             mappings[f"blocks.{i}.attn1.qkv_proj_weight"] = [
                 f"blocks.{i}.attn1.to_q.weight",
@@ -1838,6 +1961,9 @@ class WanTransformer3DModel(nn.Module):
             mappings[f"blocks.{i}.ffn.down_proj_weight"] = f"blocks.{i}.ffn.net.2.weight"
             mappings[f"blocks.{i}.ffn.down_proj_bias"] = f"blocks.{i}.ffn.net.2.bias"
 
+        mappings = _shift_block_checkpoint_keys(
+            mappings, [name for name, _ in self.named_parameters()], self.start_layer
+        )
         checkpoint = SafetensorsCheckpoint(model_name_or_path, cache_dir)
         logged_casts: set = set()
         for name, param in self.named_parameters():
@@ -1923,6 +2049,8 @@ class WanTransformer3DModel(nn.Module):
 
         # Replicated (unsharded) condition-embedder linears + final head: dequant whole.
         for model_prefix in FP8_TOP_LINEAR_MAP.values():
+            if f"{model_prefix}.weight" in self._pp_missing_parameters:
+                continue
             weight = self.get_parameter(f"{model_prefix}.weight")
             set_weight_loader(
                 weight,
@@ -1961,10 +2089,14 @@ class WanTransformer3DModel(nn.Module):
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
 
-        mappings = build_fp8_mappings(
-            self.config.num_layers,
-            self._native_fp8_modules,
-        )
+        mappings = {
+            name: keys
+            for name, keys in build_fp8_mappings(
+                self.num_local_layers,
+                self._native_fp8_modules,
+            ).items()
+            if name not in self._pp_missing_parameters
+        }
 
         # (1) Bijectivity: mapping keys must be exactly the model's parameter names.
         model_param_names = {name for name, _ in self.named_parameters()}
@@ -1979,6 +2111,9 @@ class WanTransformer3DModel(nn.Module):
                 "condition-embedder name drift is the usual cause."
             )
 
+        mappings = _shift_block_checkpoint_keys(
+            mappings, sorted(model_param_names), self.start_layer
+        )
         self._attach_fp8_dequant_loaders(tp_size)
 
         # (2) Validate every mapped FP8 weight and scale.
@@ -2022,10 +2157,10 @@ class WanTransformer3DModel(nn.Module):
         unloaded = [
             name
             for name in fp8_transformed_parameter_names(
-                self.config.num_layers,
+                self.num_local_layers,
                 self._native_fp8_modules,
             )
-            if name not in state_dict
+            if name not in state_dict and name not in self._pp_missing_parameters
         ]
         if unloaded:
             raise RuntimeError(f"fp8_row_mx: quantized weight(s) failed to load: {unloaded[:8]}")

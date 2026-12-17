@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Base loader for the per-encode text-encoder offload.
+"""Base loader for a TP-sharded text encoder staged in /dev/shm.
 
-``SharedMemoryModelLoader`` implements the load/offload lifecycle against a /dev/shm-staged
-checkpoint; per-model subclasses implement staging (``stage_to_shm``) and materialisation
+``SharedMemoryModelLoader`` stages a checkpoint in /dev/shm once and materialises this rank's shard
+from it; per-model subclasses implement staging (``stage_to_shm``) and materialisation
 (``load_to_device``).
 """
 
@@ -37,11 +37,11 @@ def _log_step(name: str, t0: float) -> None:
 
 
 class SharedMemoryModelLoader(ABC):
-    """Load/offload lifecycle for one offloadable module.
+    """Stages one module's checkpoint in /dev/shm and materialises this rank's shard from it.
 
-    ``load()`` materialises onto the device, ``offload()`` frees device memory, ``device_session()``
-    scopes both. Staging into /dev/shm happens on the first ``load()``, so a module that is never
-    loaded is never staged.
+    ``load()`` materialises onto the device; staging happens on the first call, so a module that is
+    never loaded is never staged. ``offload()`` frees the device memory and ``device_session()``
+    scopes a load and an offload, for a caller that re-materialises from the staged copy.
 
     Args:
         model: The module to manage.
@@ -55,8 +55,6 @@ class SharedMemoryModelLoader(ABC):
         self._path = path
         self._shm_path = derive_shm_path(path)
         self._staged = False
-        # Contiguous CPU copy of this rank's shard per param, filled by ``_materialize_shards``.
-        self._cpu_shard_cache: dict[str, torch.Tensor] = {}
 
     def stage_model(self) -> None:
         """Stage the checkpoint into /dev/shm (rank 0) and move the module to meta. Runs a barrier.
@@ -180,26 +178,19 @@ class SharedMemoryModelLoader(ABC):
             if dim == 0 and getattr(submodule, "bias", None) is not None:
                 shard_layout[f"{prefix}bias"] = (0, submodule.tp_rank, submodule.tp_size)
 
-        # Shards are identical across loads, so cache each contiguous CPU shard once: later loads
-        # skip the strided narrow() over the mmap'd /dev/shm file and pay only the host->device
-        # copy. This rank's shard stays in host RAM for the loader's lifetime.
-        cache = self._cpu_shard_cache
         device_state_dict: dict[str, torch.Tensor] = {}
         for name, _ in module.named_parameters():
             if name in shard_layout:
-                if name in cache:
-                    shard_cpu = cache[name]
-                else:
-                    dim, rank, tp_size = shard_layout[name]
-                    full = state_dict[name]
-                    if full.size(dim) % tp_size:
-                        raise ValueError(
-                            f"{name}: dim {dim} of {tuple(full.shape)} not divisible by tp={tp_size}"
-                        )
-                    chunk = full.size(dim) // tp_size
-                    shard_cpu = full.narrow(dim, rank * chunk, chunk).contiguous()
-                    cache[name] = shard_cpu
-                device_state_dict[name] = shard_cpu.to(device)
+                dim, rank, tp_size = shard_layout[name]
+                full = state_dict[name]
+                if full.size(dim) % tp_size:
+                    raise ValueError(
+                        f"{name}: dim {dim} of {tuple(full.shape)} not divisible by tp={tp_size}"
+                    )
+                chunk = full.size(dim) // tp_size
+                device_state_dict[name] = (
+                    full.narrow(dim, rank * chunk, chunk).contiguous().to(device)
+                )
             else:
                 device_state_dict[name] = state_dict[name].to(device)
         # Assigned directly, as load_state_dict(assign=True) would, but without the modules'

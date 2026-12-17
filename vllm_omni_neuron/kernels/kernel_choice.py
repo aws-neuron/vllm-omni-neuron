@@ -11,8 +11,13 @@ These kernel gates return through :func:`record_kernel_choice`:
   sites on the AdaLN kernel, whose launches report as adaln).
 - FLUX DiT: flux_gather_attention, flux_gather_kv_attend, flux_ring_attention.
 - FLUX VAE: flux_group_norm; its NKI convs report as vae_conv2d.
-- HunyuanVideo-1.5 DiT: hunyuan_qkv, hunyuan_attention, hunyuan_ring_attention (no torch fallback:
-  a refused kernel raises ``RuntimeError``).
+- FLUX.3 Action DiT: flux3_ring_attention (the d-major QKV kernel into the ring kernel), flux3_fp8_mlp.
+- FLUX.3 Action VAE: flux3_vae_neighborhood_attention, flux3_vae_block_chain (a wide Swin block as one
+  kernel chain).
+- HunyuanVideo-1.5 VAE: hunyuan_vae_channel_norm (falls back to diffusers' norm + SiLU).
+- HunyuanVideo-1.5 DiT: hunyuan_qkv, hunyuan_attention, hunyuan_ring_attention,
+  hunyuan_post_attention (no torch fallback on device: a refused kernel raises ``RuntimeError``;
+  at any TP degree but 4 hunyuan_post_attention takes its unfused path by design).
 - Wan VAE attention: vae_attention. Spatially-sharded Wan VAE layers record their compiler conv
   as vae_conv3d / vae_conv2d.
 - LTX-2 DiT: ltx2_video_self_attention, ltx2_audio_cross, ltx2_o_proj and ltx2_ffn (the fused
@@ -64,7 +69,8 @@ def record_kernel_choice(name: str, use_kernel: bool, reason: str, by_design: bo
         use_kernel: True if the gate selects the NKI kernel, False for the torch fallback.
         reason: Why the gate decided this. For a fallback, give the failed condition.
         by_design: True if the torch path is the measured choice for this shape, for example a
-            VAE conv with too few channels. The fallback is logged, but it never raises.
+            VAE conv with too few channels, or the only path this configuration supports. The
+            fallback is logged, but it never raises.
 
     Raises:
         NkiKernelRequiredError: ``use_kernel`` and ``by_design`` are False, and

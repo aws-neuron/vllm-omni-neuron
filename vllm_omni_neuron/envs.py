@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     VLLM_OMNI_NEURON_HY_TEACACHE_COLLECT_TAG: str | None = None
     VLLM_OMNI_NEURON_HY_DUMP_INIT_LATENTS: str | None = None
     VLLM_OMNI_NEURON_HY_DUMP_FINAL_LATENTS: str | None = None
+    # HunyuanVideo-1.5 VAE: gather the decoded tiles to rank 0 through /dev/shm. Set 0 to gather
+    # them on the device instead; if any rank sets 0, every rank gathers on the device.
+    VLLM_OMNI_NEURON_HY_VAE_HOST_GATHER: bool = True
     # --- LTX-2: operational settings ---
     # The ranks that decode no video tile, for example "0,32-47" ("" for none). Unset: see
     # ltx2_neuron_vae.default_skip_ranks.
@@ -138,6 +141,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_OMNI_NEURON_HY_TEACACHE_COLLECT_TAG"
     )
     or None,
+    "VLLM_OMNI_NEURON_HY_VAE_HOST_GATHER": lambda: _get_bool(
+        "VLLM_OMNI_NEURON_HY_VAE_HOST_GATHER", True
+    ),
     "VLLM_OMNI_NEURON_LTX2_AUDIO_OVERLAP": lambda: _get_bool(
         "VLLM_OMNI_NEURON_LTX2_AUDIO_OVERLAP", True
     ),

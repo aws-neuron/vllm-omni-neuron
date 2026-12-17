@@ -6,13 +6,18 @@ upstream's ``DiffusionStageRole``. FULL / DENOISE run the DiT
 (:class:`.lingbot_transformer.LingBotTransformer3DModel`, TP8 x CP8 at LNC 1) through
 :class:`.dit_runtime.LingBotDiTRuntime`'s static graphs over the paged KV pool; ENCODE and
 DECODE (:mod:`.roles`) run beside it on the role workers (:mod:`.role_workers`), reached through
-:class:`.aux_backend.LingBotAuxBackend`. Serving is step execution; request mode runs only the
-warm-up rollout, which compiles every DiT graph at load. ``docs/design/ar_diffusion.md``
-describes the chunk loop and the ENCODE / DECODE overlap.
+:class:`.aux_backend.LingBotAuxBackend` (disaggregated serving: ``lingbot_aux.roles`` on other
+cores), or in this pipeline on the DiT's ranks, sequentially with the DiT (monolithic serving:
+``lingbot_aux.roles`` on the DiT's own devices):
+the sharded Wan VAE and the tensor-parallel UMT5 replace upstream's modules, and their graphs go
+through the DiT runtime's launch queue with every hand-off on the device. Serving is
+step execution; request mode runs only the warm-up rollout, which compiles every DiT graph at
+load. ``docs/design/ar_diffusion.md`` describes the chunk loop and both serving modes.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -47,10 +52,12 @@ from vllm_omni.diffusion.models.lingbot_world.pipeline import (
     LINGBOT_DMD_TIMESTEPS,
     LingBotWorldCausalDMDPipeline,
     _build_shifted_flow_schedule,
+    _encoder_caches_identical,
     _positive_finite_flow_shift,
     _validate_parallel_config,
     _validate_scheduler_config,
 )
+from vllm_omni.diffusion.models.lingbot_world.pixel_output import planar_pixels_to_host
 from vllm_omni.diffusion.models.utils import _load_json
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -64,6 +71,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from vllm_omni_neuron.diffusion.ar_diffusion.capability import SupportsNeuronARDiffusionKV
 from vllm_omni_neuron.diffusion.ar_diffusion.kv_cache import paged_inputs_from_contexts
+from vllm_omni_neuron.diffusion.models.lingbot_world.capture import LingBotCapture
 from vllm_omni_neuron.diffusion.models.lingbot_world.dist import (
     broadcast_cpu_from_rank0,
     fatal_on_output_rank,
@@ -73,7 +81,10 @@ from vllm_omni_neuron.diffusion.models.lingbot_world.dit_runtime import (
     DEFAULT_MAX_INFLIGHT,
     LingBotDiTRuntime,
 )
-from vllm_omni_neuron.diffusion.models.lingbot_world.role_workers import DEFAULT_AUX
+from vllm_omni_neuron.diffusion.models.lingbot_world.role_workers import (
+    DEFAULT_AUX,
+    serving_placement,
+)
 from vllm_omni_neuron.diffusion.models.lingbot_world.roles import LingBotRoles, _tokenize
 
 logger = logging.getLogger(__name__)
@@ -86,6 +97,10 @@ WARMUP_KEY = "_neuron_lingbot_warmup_chunk"
 WARMUP_CHUNKS = 6
 #: Text-encoder outputs / DiT text K/V kept per prompt.
 _PROMPT_CACHE_SIZE = 4
+#: Monolithic serving: the next chunk's denoise steps queued before rank 0 waits for this chunk's
+#: decoded frames (the rest are queued right after). One keeps the cores busy through the
+#: readback without delaying the frames behind a whole chunk.
+_MONOLITHIC_STEPS_BEFORE_READBACK = 1
 
 
 class LingBotWarmupError(BaseException):
@@ -110,6 +125,11 @@ def _lru(cache: OrderedDict, key, make: Callable[[], Any], size: int = _PROMPT_C
     return value
 
 
+def _prompt_text(prompt: str) -> str:
+    """The prompt as encoded: whitespace runs become one space."""
+    return " ".join(prompt.strip().split())
+
+
 def _tail(trajectory: CameraTrajectory, stop: int | None = None) -> CameraTrajectory:
     """The pose before frame ``stop`` (default: the last), the next chunk's anchor."""
     stop = int(trajectory.poses.shape[0]) if stop is None else stop
@@ -129,6 +149,7 @@ class LingBotNeuronConfig:
     max_inflight: int = DEFAULT_MAX_INFLIGHT  # lingbot_max_inflight
     aux: dict = field(default_factory=lambda: dict(DEFAULT_AUX))  # lingbot_aux
     timing_file: str | None = None  # lingbot_timing_file: per-chunk timing rows (JSON lines)
+    capture_dir: str | None = None  # lingbot_capture_dir: test-only chunk capture (capture.py)
 
     @classmethod
     def from_model_config(cls, model_config: dict) -> LingBotNeuronConfig:
@@ -143,7 +164,17 @@ class LingBotNeuronConfig:
             max_inflight=int(model_config.get("lingbot_max_inflight", DEFAULT_MAX_INFLIGHT)),
             aux={**DEFAULT_AUX, **dict(model_config.get("lingbot_aux") or {})},
             timing_file=model_config.get("lingbot_timing_file"),
+            capture_dir=model_config.get("lingbot_capture_dir") or None,
         )
+
+    def placement_geometry(self, vae_config: dict) -> dict:
+        """The geometry the ENCODE / DECODE placement checks (:func:`.role_workers.
+        serving_placement`): the video size and the checkpoint VAE's spatial factor."""
+        return {
+            "ar_diffusion_height": self.height,
+            "ar_diffusion_width": self.width,
+            "vae_scale_factor_spatial": int(vae_config.get("scale_factor_spatial", 8)),
+        }
 
 
 @dataclass
@@ -155,6 +186,8 @@ class _StartedChunk:
     flow: torch.Tensor | None
     steps: int
     started: float
+    #: The chunk's commit pass, when it was launched with its steps: ``(ctxs, paged, done, x0)``.
+    commit: tuple | None = None
 
 
 @dataclass
@@ -167,6 +200,99 @@ class _NeuronLingBotSession:
     started: dict[int, _StartedChunk] = field(default_factory=dict)
 
 
+# ------------------------------------------------------------------ monolithic serving
+
+
+@dataclass
+class _EncodeSession:
+    """Monolithic serving: one session's condition sequence (every DiT rank)."""
+
+    image: torch.Tensor  # host [1, 3, 1, H, W] in [-1, 1]
+    chunks: int | None
+    state: object | None = None  # the encoder's WanStreamingEncodeState (None past the fixed point)
+    encoded: int = 0  # chunks launched
+    fixed: torch.Tensor | None = None  # the fixed point's device condition
+    fixed_chunk: int | None = None
+    # (chunk, device condition, encoder history after it) not yet checked for the fixed point
+    pending: tuple | None = None
+    prev_latent: torch.Tensor | None = None
+    prev_history: list | None = None
+    last: torch.Tensor | None = None  # the last launched chunk's device condition
+    launch_ms: dict = field(default_factory=dict)  # chunk -> host launch ms
+
+
+class _DecodeFrame(nn.Module):
+    """One latent frame of the streaming decode from the DiT's ``x0``, one launch per rank.
+
+    ``x0`` (fp32 ``[1, z_dim, F, h, w]``, normalized) and ``frame`` (fp32 one-hot ``[F]``) ->
+    un-normalized bf16 latent frame -> the sharded per-frame decode
+    (``ShardedWanDecoderFrame``: this rank's block, its causal cache, the frame all-gather) ->
+    pixels: ``[3, T, H, W]`` holding the uint8 values as bf16 (upstream ``_uint8_frames``'
+    arithmetic: ``(v / 2 + 0.5).clamp(0, 1)`` in the decoder dtype, then ``* 255`` and round in
+    fp32; every integer up to 256 is exact in bf16).
+    """
+
+    def __init__(self, frame, mean, std):
+        super().__init__()
+        self.frame = frame
+        self.register_buffer("mean", mean, persistent=False)
+        self.register_buffer("std", std, persistent=False)
+
+    def forward(self, x0, select, *flat_cache, first_chunk):
+        from vllm_omni_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import (
+            SpatialShardContext,
+        )
+
+        z = SpatialShardContext._masked_select(x0, select > 0, 2).unsqueeze(2)
+        z = (z * self.std + self.mean).to(torch.bfloat16)
+        video, *cache = self.frame(z, *flat_cache, first_chunk=first_chunk)
+        video = video.clamp(-1.0, 1.0)
+        pixels = (video[0] / 2 + 0.5).clamp(0, 1).float().mul(255).round().to(torch.bfloat16)
+        return pixels, *cache
+
+
+class _Condition(nn.Module):
+    """``[1, t + z_dim, F, h, w]`` fp32 condition (the ``t = vae_scale_factor_temporal``-channel
+    mask + the normalized image latent) from the encoder's gathered moments of the chunk's ``F`` latent frames (upstream ``_condition_from_latents``)."""
+
+    def __init__(self, mean, std):
+        super().__init__()
+        self.register_buffer("mean", mean, persistent=False)
+        self.register_buffer("std", std, persistent=False)
+
+    def forward(self, mask, *moments):
+        latent = torch.cat(moments, dim=2)
+        latent = latent[:, : latent.shape[1] // 2].float()
+        latent = (latent - self.mean) / self.std
+        return torch.cat((mask, latent), dim=1)
+
+
+def _monolithic_contexts(group, grid, *, latent_rows: int, pixel_rows: int, cell: int):
+    """The decoder's and the encoder's spatial-shard contexts of monolithic serving: one set of
+    row / column groups over ``group`` (the encoder's context is the decoder's
+    :meth:`~SpatialShardContext.sibling`), each padded for its own rows (the decoder's latent
+    rows, the encoder's pixel rows in ``cell``-row latent cells). Collective (the groups)."""
+    from vllm_omni_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import (
+        SpatialShardContext,
+    )
+
+    dec_ctx = SpatialShardContext.for_group(group, *grid)
+    enc_ctx = dec_ctx.sibling()
+    # A grid whose rows do not divide the frame (8 x 8 of 60 latent rows) pads its bottom to the
+    # next multiple (exact: see SpatialShardContext.set_row_padding); a no-op otherwise.
+    dec_ctx.pad_to_grid(latent_rows)
+    enc_ctx.pad_to_grid(pixel_rows, cell)
+    return dec_ctx, enc_ctx
+
+
+def _world_group():
+    """A new group over the whole world. Collective: every rank creates it, in the same order."""
+    import torch.distributed as dist
+    from vllm_neuron.envs import get_dist_backend
+
+    return dist.new_group(ranks=list(range(dist.get_world_size())), backend=get_dist_backend())
+
+
 class NeuronLingBotWorldPipeline(
     LingBotRoles,
     LingBotWorldCausalDMDPipeline,
@@ -176,7 +302,8 @@ class NeuronLingBotWorldPipeline(
 
     Every graph is compiled and the DiT's warm-up rollout runs at load: ``enforce_eager`` and
     ``ar_diffusion_kv_config.warmup_cudagraph: false`` are rejected. A role instance gets the
-    decoder's VAE (``shared_vae``) and, in CPU tests, ``compile_graphs=False`` from its host.
+    decoder's VAE and spatial-shard context (``shared_vae``, ``shared_ctx``) and, in CPU tests,
+    ``compile_graphs=False`` from its host.
     """
 
     supports_step_execution: ClassVar[bool] = True
@@ -186,9 +313,17 @@ class NeuronLingBotWorldPipeline(
     _encoder_modules: ClassVar[list[str]] = []
     _vae_modules: ClassVar[list[str]] = []
     _AR_BRANCH = "main"
+    #: Test-only chunk capture (``model_config.lingbot_capture_dir``); ``None``: off.
+    _capture: LingBotCapture | None = None
 
     def __init__(
-        self, *, od_config, prefix: str = "", shared_vae=None, compile_graphs: bool = True
+        self,
+        *,
+        od_config,
+        prefix: str = "",
+        shared_vae=None,
+        shared_ctx=None,
+        compile_graphs: bool = True,
     ) -> None:
         # Upstream's __init__ builds the GPU modules; Neuron builds its own.
         nn.Module.__init__(self)
@@ -227,7 +362,9 @@ class NeuronLingBotWorldPipeline(
             # Its host (the role-worker world) has set up this role's world.
             self.device = getattr(od_config, "device", None) or get_local_device()
             if self.stage_role == DiffusionStageRole.ENCODE:
-                self._init_encode_role(model_config, compile_graphs=compile_graphs, vae=shared_vae)
+                self._init_encode_role(
+                    model_config, compile_graphs=compile_graphs, vae=shared_vae, ctx=shared_ctx
+                )
             else:
                 self._init_decode_role(model_config, compile_graphs=compile_graphs)
             return
@@ -269,18 +406,33 @@ class NeuronLingBotWorldPipeline(
         self._kv_views: tuple[torch.Tensor, ...] | None = None
         self._max_inflight = config.max_inflight
         self._role_world = None
+        # Monolithic serving's VAE grid (None: disaggregated serving).
+        self._monolithic_grid: tuple[int, int] | None = None
         if self.stage_role == DiffusionStageRole.FULL:
-            from vllm_omni_neuron.diffusion.models.lingbot_world.role_workers import role_world
-
-            # The role workers' placement, validated at load.
-            self._role_world = role_world(
+            # The ENCODE / DECODE placement, validated at load (lingbot_aux.roles): the role
+            # workers' own world, or (monolithic) the DiT's ranks.
+            self._monolithic_grid, world = serving_placement(
                 config.aux,
-                geometry={"ar_diffusion_height": config.height, "ar_diffusion_width": config.width},
+                geometry=config.placement_geometry(self._vae_config),
+                world_size=int(od_config.parallel_config.world_size),
             )
-        self._aux = None  # the LingBotAuxBackend on DiT rank 0 (the role workers, or injected)
+            if self._monolithic_grid is None:
+                self._role_world = world
+        # The LingBotAuxBackend on DiT rank 0 (the role workers, or injected); None when monolithic.
+        self._aux = None
+        # Monolithic serving: the UMT5 / VAE modules and the sessions' encoder / decoder state,
+        # built by _build_monolithic on every DiT rank.
+        self.text_encoder = None
+        self.vae = None
+        self._encodes: dict[str, _EncodeSession] = {}
+        self._decodes: dict = {}  # request -> the sharded decoder's WanStreamingDecodeState
+        self._prompt_ms: dict[str, float] = {}
+        # One session's encoder history and decoder cache on this rank (the KV sizing).
+        self._encoder_state_bytes = self._decoder_state_bytes = 0
         self._runtime: LingBotDiTRuntime | None = None
         self._compile_graphs = False
         self._perf_file = config.timing_file
+        self._capture = LingBotCapture(config.capture_dir) if config.capture_dir else None
         self.setup_diffusion_pipeline_profiler(
             profiler_targets=[],
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler,
@@ -345,14 +497,21 @@ class NeuronLingBotWorldPipeline(
         return self._runtime
 
     def _start_aux(self) -> None:
-        """FULL: start the role workers on DiT rank 0 (DENOISE gets :meth:`set_aux_backend`)."""
+        """FULL: start the role workers on DiT rank 0, or (monolithic) build UMT5 and the VAE on
+        every DiT rank (DENOISE gets :meth:`set_aux_backend`)."""
         role = getattr(self, "stage_role", DiffusionStageRole.FULL)
-        if role != DiffusionStageRole.FULL or not is_output_rank() or self._aux is not None:
+        if role != DiffusionStageRole.FULL or not self._calls_aux():
             return
-        from vllm_neuron import envs
+        if self._aux is not None or self.vae is not None:
+            return
+        if self._monolithic:
+            from vllm_neuron import envs
 
-        if envs.VLLM_NEURON_CPU_MODE:
-            logger.warning("LingBot role workers (ENCODE / DECODE) are not started in CPU mode")
+            if envs.VLLM_NEURON_CPU_MODE:
+                raise RuntimeError(
+                    "LingBot monolithic serving: ENCODE / DECODE are not built in CPU mode"
+                )
+            self._build_monolithic()  # pragma: no cover - compiles Neuron graphs
             return
         from vllm_omni_neuron.diffusion.models.lingbot_world.role_workers import (
             ROLE_CHANNELS_ATTR,
@@ -372,6 +531,17 @@ class NeuronLingBotWorldPipeline(
         """Inject the ENCODE / DECODE backend (a :class:`.aux_backend.LingBotAuxBackend`)."""
         self._aux = backend
 
+    @property
+    def _monolithic(self) -> bool:
+        """Monolithic serving: ENCODE / DECODE run in the DiT's ranks (``lingbot_aux.roles`` on
+        the DiT's devices)."""
+        return self._monolithic_grid is not None
+
+    def _calls_aux(self) -> bool:
+        """Whether this rank runs ENCODE / DECODE work: DiT rank 0 (the role workers' client), or
+        every DiT rank when monolithic."""
+        return is_output_rank() or self._monolithic
+
     def _require_aux(self):
         if self._aux is None:
             raise RuntimeError(
@@ -379,6 +549,256 @@ class NeuronLingBotWorldPipeline(
                 "DiT rank 0"
             )
         return self._aux
+
+    # -- monolithic serving: UMT5 and the sharded VAE on the DiT's ranks ---------------------
+
+    def _build_monolithic(self) -> None:  # pragma: no cover - loads and compiles Neuron graphs
+        """Build UMT5 (tensor-parallel over the world) and the VAE (the sharded decoder and
+        condition encoder over the monolithic grid, one block per rank) on every DiT rank,
+        and warm every graph up. Collective: every rank in the same order. Every graph launches
+        through the DiT runtime's bounded queue (``self.runtime.launch``)."""
+        import torch.distributed as dist
+
+        from vllm_omni_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import (
+            SpatialShardedWanDecoder,
+            SpatialShardedWanEncoder,
+        )
+        from vllm_omni_neuron.diffusion.models.lingbot_world.roles import (
+            VAE_COMPILER_ARGS,
+            _compile_backend,
+        )
+
+        t0 = time.perf_counter()
+        grid = self._monolithic_grid
+        world = dist.get_world_size()
+        # One group over the whole world for UMT5 and the VAE grid (as the role workers' world).
+        group = _world_group()
+        self._build_text_encoder(group, world, compile_graphs=True)
+
+        self.vae = vae = self._build_vae()
+        mean, std = (t.to(self.device) for t in self._vae_latent_stats(torch.zeros(1)))
+        options = {"compiler_args": list(VAE_COMPILER_ARGS)}
+
+        def compiled(module, name):
+            return torch.compile(
+                module,
+                backend=_compile_backend(),
+                fullgraph=True,
+                options={**options, "model_name": name},
+            )
+
+        latent_h, latent_w = self._latent_hw()
+        dec_ctx, enc_ctx = _monolithic_contexts(
+            group,
+            grid,
+            latent_rows=latent_h,
+            pixel_rows=self._ar_height,
+            cell=self.vae_scale_factor_spatial,
+        )
+        self._vae_decoder = SpatialShardedWanDecoder(vae, group, *grid, ctx=dec_ctx)
+        self._vae_decoder.register_replica_groups()
+        frame = _DecodeFrame(self._vae_decoder.frame, mean, std)
+        self._decode_graphs = {
+            first: functools.partial(
+                compiled(frame, f"lingbot_monolithic_dec_{'first' if first else 'rest'}"),
+                first_chunk=first,
+            )
+            for first in (True, False)
+        }
+        f = self._frames_per_chunk
+        self._frame_select = [
+            torch.nn.functional.one_hot(torch.tensor(i), f).float().to(self.device)
+            for i in range(f)
+        ]
+
+        self._vae_encoder = SpatialShardedWanEncoder(vae, group, *grid, ctx=enc_ctx, pad_rows=True)
+        self._vae_encoder.compile(
+            backend=_compile_backend(),
+            fullgraph=True,
+            options={**options, "model_name": "lingbot_monolithic_enc"},
+        )
+        self._condition_graph = compiled(_Condition(mean, std), "lingbot_monolithic_condition")
+        t = self.vae_scale_factor_temporal
+        in_h, in_w = self._vae_encoder.input_extent(self._ar_height, self._ar_width)
+        # Cast on the host: Lite rejects a combined device + dtype conversion.
+        self._zero_block = torch.zeros(1, 3, t, in_h, in_w, dtype=vae.dtype).to(self.device)
+        # The condition's temporal mask: one channel per pixel frame of a latent frame.
+        self._masks = {}
+        for first in (True, False):
+            m = torch.zeros(1, t, f, latent_h, latent_w, dtype=torch.float32)
+            if first:
+                m[:, :, 0] = 1
+            self._masks[first] = m.to(self.device)
+        self._warm_up_monolithic()
+        if is_output_rank():
+            logger.info(
+                "LingBot monolithic serving on the DiT's %d ranks (VAE %dx%d, UMT5 TP%d) "
+                "built and warmed up in %.1f s",
+                world,
+                *grid,
+                world,
+                time.perf_counter() - t0,
+            )
+
+    def _warm_up_monolithic(self) -> None:  # pragma: no cover - compiles Neuron graphs
+        """Compile every monolithic graph (UMT5, every encoder graph and the condition graph,
+        both decode graphs) and record one session's device state size."""
+        ids = torch.zeros(1, _MAX_SEQUENCE_LENGTH, dtype=torch.long)
+        # The runner serves under torch.inference_mode(): warm up under it too, or every graph
+        # is traced again (a guard on the grad mode) in the first served session.
+        with torch.inference_mode():
+            self._umt5(ids, torch.ones_like(ids)).cpu()
+            self._open_encode(
+                "__warmup__", torch.zeros(1, 3, 1, self._ar_height, self._ar_width), None
+            )
+            enc = self._encodes["__warmup__"]
+            # The opening and the continuation graphs, then the zero chunks until the encoder
+            # holds every skipped segment's output, so the state size is the steady one.
+            chunk = 0
+            while chunk < 2 or set(enc.state.steady_outputs) != set(
+                self._vae_encoder.zero_steady_after
+            ):
+                self._launch_encode(enc, chunk).cpu()
+                chunk += 1
+            z_dim = int(self.vae.config.z_dim)
+            x0 = torch.zeros(1, z_dim, self._frames_per_chunk, *self._latent_hw()).to(self.device)
+            for _ in range(2):  # the first-frame and the steady decode graphs
+                for out in self._launch_decode("__warmup__", x0):
+                    out.cpu()
+            self._encoder_state_bytes = enc.state.nbytes()
+            self._decoder_state_bytes = self._decodes["__warmup__"].nbytes()
+        self._release_monolithic("__warmup__")
+
+    def _open_encode(self, request_id: str, image: torch.Tensor, chunks: int | None) -> None:
+        """Every rank: start ``request_id``'s condition sequence from its source image."""
+        self._encodes[request_id] = _EncodeSession(
+            image=image.float().cpu(),
+            chunks=chunks,
+            state=self._vae_encoder.new_encode_state(request_id),
+        )
+
+    def _launch_encode(self, enc: _EncodeSession, chunk: int) -> torch.Tensor:
+        """Queue chunk ``chunk``'s encode (one encoder step per latent frame: the image, then
+        ``vae_scale_factor_temporal`` zero pixel frames each) and its condition graph; returns the
+        device condition."""
+        encoder, size = self._vae_encoder, (self._ar_height, self._ar_width)
+        launch = self.runtime.launch
+        moments = []
+        for i in range(self._frames_per_chunk):
+            if chunk == 0 and i == 0:
+                # The full image: the encoder pads it and takes this rank's haloed block.
+                x = encoder.encode_chunk(enc.image.to(self.vae.dtype), enc.state, launch=launch)
+            else:
+                # Zero frames: the encoder's zero-input schedule applies.
+                x = encoder.encode_chunk(
+                    self._zero_block,
+                    enc.state,
+                    block=True,
+                    full_size=size,
+                    zeros=True,
+                    launch=launch,
+                )
+            moments.append(x)
+        return self.runtime.launch(self._condition_graph, self._masks[chunk == 0], *moments)
+
+    @torch.no_grad()
+    def _monolithic_condition(self, request_id: str, chunk: int) -> torch.Tensor:
+        """Chunk ``chunk``'s ``[1, t + z_dim, F, h, w]`` fp32 condition on the device (every rank, in
+        lockstep): the fixed point's once reached, else the chunk's encode, queued now."""
+        enc = self._encodes[request_id]
+        if enc.fixed is None:
+            self._resolve_condition(request_id)
+        if enc.fixed is not None:
+            return enc.fixed
+        if enc.encoded != chunk:
+            raise RuntimeError(f"condition chunks out of order: {chunk} after {enc.encoded}")
+        if enc.chunks is not None and chunk >= enc.chunks:
+            return enc.last
+        t0 = time.perf_counter()
+        cond = self._launch_encode(enc, chunk)
+        enc.launch_ms[chunk] = _ms(t0)
+        enc.encoded += 1
+        enc.last = cond
+        enc.pending = (chunk, cond, list(enc.state.feat_map))
+        return cond
+
+    @torch.no_grad()
+    def _resolve_condition(self, request_id: str) -> None:
+        """The fixed-point check of the last encoded chunk, as the role workers' (a history
+        bit-identical to the one it was given; it is only read back once two consecutive
+        conditions agree). Host readbacks; every rank, in lockstep, and every decision is agreed
+        over the ranks. Called once its graphs are queued behind other work."""
+        from vllm_omni_neuron.diffusion.models.lingbot_world.roles import _agreed
+
+        enc = self._encodes.get(request_id)
+        if enc is None or enc.pending is None:
+            return
+        chunk, cond, history_dev = enc.pending
+        enc.pending = None
+        latent = cond.cpu()[:, self.vae_scale_factor_temporal :]
+        fixed = False
+        repeated = enc.prev_latent is not None and torch.equal(latent, enc.prev_latent)
+        if _agreed(repeated, rank0=False):
+            history = [t.cpu() for t in history_dev]
+            fixed = _agreed(_encoder_caches_identical(enc.prev_history, history), rank0=False)
+            enc.prev_history = history
+        else:
+            enc.prev_history = None
+        enc.prev_latent = latent
+        if fixed:
+            enc.fixed, enc.fixed_chunk = cond, chunk
+            enc.state = None
+            enc.prev_history = enc.prev_latent = None
+
+    @torch.no_grad()
+    def _launch_decode(self, request_id: str, x0: torch.Tensor) -> list[torch.Tensor]:
+        """Queue the chunk's decode (one graph per latent frame) from the device ``x0``; returns
+        the frames' device pixels (every rank; rank 0 reads them back with :meth:`_frames`)."""
+        dec = self._decodes.get(request_id)
+        if dec is None:
+            dec = self._decodes[request_id] = self._vae_decoder.new_decode_state(request_id)
+        if dec.feat_map is None:
+            # The zero cache of this rank's padded latent block.
+            ctx = self._vae_decoder.ctx
+            latent_h, latent_w = self._latent_hw()
+            block = ctx.local_extent(ctx.padded_height(latent_h), latent_w)
+            z_dim = int(self.vae.config.z_dim)
+            probe = torch.zeros(1, z_dim, 1, *block, dtype=self.vae.dtype).to(self.device)
+            dec.feat_map = self.vae._init_feat_cache(probe)
+        outs = []
+        for i in range(self._frames_per_chunk):
+            graph = self._decode_graphs[dec.frames_decoded == 0]
+            res = self.runtime.launch(graph, x0, self._frame_select[i], *dec.feat_map)
+            outs.append(res[0])
+            dec.feat_map = list(res[1:])
+            dec.frames_decoded += 1
+        return outs
+
+    @staticmethod
+    def _frames(outs: list[torch.Tensor]) -> np.ndarray:
+        """Rank 0: the decoded chunk's ``(T, H, W, 3)`` uint8 frames (waits for its decode)."""
+        return planar_pixels_to_host(torch.cat([o.cpu() for o in outs], dim=1).to(torch.uint8))
+
+    def _monolithic_timings(self, request_id: str, chunk: int) -> dict:
+        """The chunk's host-side times for its timing row (the device work is in the queue)."""
+        out = {}
+        if chunk == 0 and request_id in self._prompt_ms:
+            out["prompt_encode_ms"] = self._prompt_ms.pop(request_id)
+        enc = self._encodes.get(request_id)
+        if enc is not None:
+            if chunk in enc.launch_ms:
+                out["condition_launch_ms"] = enc.launch_ms.pop(chunk)
+            if enc.fixed_chunk is not None:
+                out["condition_fixed_chunk"] = enc.fixed_chunk
+        return out
+
+    def _release_monolithic(self, request_id: str) -> None:
+        """Every rank: drop the session's encoder / decoder state (no collectives)."""
+        self._encodes.pop(request_id, None)
+        dec = self._decodes.pop(request_id, None)
+        if dec is not None:
+            dec.release()
+        self._prompt_ms.pop(request_id, None)
 
     # -- runtime interface ----------------------------------------------------------------
 
@@ -405,7 +825,10 @@ class NeuronLingBotWorldPipeline(
             num_kv_heads=int(model.num_local_heads),
             head_size=int(model.head_dim),
             cross_attention=(),
-            model_owned_state_bytes_per_session=text_kv + 2 * (camera + rope + latent),
+            model_owned_state_bytes_per_session=text_kv
+            + 2 * (camera + rope + latent)
+            + 2 * self._condition_encoder_cache_bytes()
+            + self._streaming_decode_bytes_per_session(),
             # One session at a time: the role workers hold one session's condition and decode
             # state. Upstream's scheduler runs one request (max_num_seqs: 1) and queues the next;
             # admitting the queued session evicts (and releases) the finished one.
@@ -413,10 +836,15 @@ class NeuronLingBotWorldPipeline(
         )
 
     def _condition_encoder_cache_bytes(self) -> int:
-        return 0  # the condition encoder's history lives on the role workers
+        """One session's encoder history on this rank: monolithic serving's, measured by its
+        warm-up (0 in disaggregated serving: the role workers hold it)."""
+        return self._encoder_state_bytes
 
     def _streaming_decode_bytes_per_session(self) -> int:
-        return 0  # the decoder's state lives on the role workers
+        """One session's decoder cache on this rank, twice (a launch's new cache is allocated
+        while its input cache is alive; the KV sizing counts the encoder history twice too):
+        monolithic serving's, measured by its warm-up (0 in disaggregated serving)."""
+        return 2 * self._decoder_state_bytes
 
     def bind_neuron_kv_cache(self, kv_cache) -> None:
         """Bind the runner's paged pool views into the DiT (once, before the warm-up)."""
@@ -438,9 +866,13 @@ class NeuronLingBotWorldPipeline(
 
     def _release_streaming_decode_state(self, session_id: str) -> None:
         # Reached from upstream's reset / close after the session's own state is dropped.
-        if self._aux is not None and is_output_rank():
+        if self._monolithic:
+            self._release_monolithic(session_id)
+        elif self._aux is not None and is_output_rank():
             with fatal_on_output_rank("the role workers' session release"):
                 self._aux.release(session_id)
+        if self._capture is not None:
+            self._capture.finish(session_id)
 
     # -- prompt / condition / camera (host side) -------------------------------------
 
@@ -452,8 +884,35 @@ class NeuronLingBotWorldPipeline(
         dtype: torch.dtype,
         request_id: str = "prompt",
     ):
-        """UMT5 on the role workers (DiT rank 0), broadcast to every DiT rank; cached per prompt."""
-        text = " ".join(prompt.strip().split())
+        """UMT5 on the role workers (DiT rank 0), broadcast to every DiT rank, or (monolithic) on
+        every DiT rank; cached per prompt. The host embeddings."""
+        return self._prompt_embeds(prompt, max_sequence_length, dtype, request_id)[0]
+
+    def _prompt_embeds(self, prompt: str, max_sequence_length: int, dtype, request_id: str):
+        """``(host, device)`` embeddings of ``prompt``. ``device``: the monolithic UMT5's fresh
+        output, which feeds the text K/V graph without a host round trip (``None`` for a cached
+        prompt and on the role workers; only the host copy is cached)."""
+        text = _prompt_text(prompt)
+        key = (text, int(max_sequence_length), dtype)
+        hidden = int(self.transformer.text_embedding[0].in_features)
+        if self._monolithic:
+            fresh = {}
+
+            def encode_monolithic():
+                tokens = _tokenize(self.tokenizer, text, max_sequence_length)
+                t0 = time.perf_counter()
+                with torch.no_grad():
+                    device = self._umt5(tokens.input_ids, tokens.attention_mask)
+                # To the host (the request state's copy) before the dtype conversion: Lite
+                # rejects an eager one on the device. Waits for the encode.
+                host = device.cpu().to(dtype)
+                self._prompt_ms[request_id] = _ms(t0)
+                if tuple(host.shape) != (1, max_sequence_length, hidden):
+                    raise RuntimeError(f"UMT5 returned {tuple(host.shape)}")
+                fresh["device"] = device
+                return host
+
+            return _lru(self._prompt_embeds_cache, key, encode_monolithic), fresh.get("device")
 
         def encode():
             embeds = None
@@ -465,10 +924,9 @@ class NeuronLingBotWorldPipeline(
                         request_id, prompt_tokens=(tokens.input_ids, tokens.attention_mask)
                     )
                     embeds = aux.prompt_embeds(request_id).to(dtype)
-            hidden = int(self.transformer.text_embedding[0].in_features)
             return broadcast_cpu_from_rank0(embeds, (1, max_sequence_length, hidden), dtype)
 
-        return _lru(self._prompt_embeds_cache, (text, int(max_sequence_length), dtype), encode)
+        return _lru(self._prompt_embeds_cache, key, encode), None
 
     def _session_text_kv(self, prompt_embeds: torch.Tensor, key) -> tuple[torch.Tensor, ...]:
         # One prompt's text K/V on the device, as the KV spec counts (the prompt embeddings stay
@@ -484,7 +942,10 @@ class NeuronLingBotWorldPipeline(
         return mean.view(1, -1, 1, 1, 1), std.view(1, -1, 1, 1, 1)
 
     def _chunk_condition(self, session_id: str, chunk: int, dtype) -> torch.Tensor:
-        """``[1, 20, F, h, w]`` (mask + normalized image latent) on every DiT rank (host)."""
+        """``[1, t + z_dim, F, h, w]`` (the temporal mask + normalized image latent) on every
+        DiT rank (host; in monolithic serving on the device, the chunk's encode queued until the fixed point)."""
+        if self._monolithic:
+            return self._monolithic_condition(session_id, chunk)
         shape = (1, int(self.transformer.config.out_channels), self._frames_per_chunk)
         shape += self._latent_hw()
         latent = None
@@ -601,7 +1062,10 @@ class NeuronLingBotWorldPipeline(
         # Validated on every rank (a bad request image fails the request on all of them); only the
         # role-worker submit is rank 0's.
         source_image = self._source_image(req_inputs)
-        if is_output_rank():
+        if self._monolithic:
+            # Every rank: the chunks' encodes are queued with the DiT's graphs.
+            self._open_encode(state.request_id, source_image, total_chunks)
+        elif is_output_rank():
             # The condition encoder starts at session open, before the prompt encode, and works
             # through the sequence (up to the session's chunks) while the DiT runs.
             with fatal_on_output_rank("the session's condition encode"):
@@ -610,11 +1074,8 @@ class NeuronLingBotWorldPipeline(
                 )
         dtype = self.transformer.dtype
         t0 = time.perf_counter()
-        prompt_embeds = self.encode_prompt(
-            req_inputs.prompt,
-            max_sequence_length=req_inputs.max_sequence_length,
-            dtype=dtype,
-            request_id=state.request_id,
+        prompt_embeds, device_embeds = self._prompt_embeds(
+            req_inputs.prompt, req_inputs.max_sequence_length, dtype, state.request_id
         )
         prompt_ms = _ms(t0)
         text_key = (req_inputs.prompt, int(req_inputs.max_sequence_length), str(dtype))
@@ -637,11 +1098,23 @@ class NeuronLingBotWorldPipeline(
             "camera_tail": None,
             "camera_action_script": script,
             "trajectory_poses": trajectory,
-            "text_kv": self._session_text_kv(prompt_embeds, text_key),
+            "text_kv": self._session_text_kv(
+                prompt_embeds if device_embeds is None else device_embeds, text_key
+            ),
             "constants": self.runtime.session_constants([t for t, _ in schedule]),
             "prompt_wait_ms": prompt_ms,
         }
         self._ar_sessions[state.request_id] = _NeuronLingBotSession()
+        if self._capture is not None:
+            self._capture.begin(
+                state.request_id,
+                prompt=_prompt_text(req_inputs.prompt),
+                seed=getattr(state.sampling, "seed", None),
+                max_sequence_length=req_inputs.max_sequence_length,
+                schedule=schedule,
+                prompt_embeds=prompt_embeds,
+                total_chunks=total_chunks,
+            )
         return state
 
     def _source_image(self, inputs) -> torch.Tensor:
@@ -768,8 +1241,19 @@ class NeuronLingBotWorldPipeline(
                 for _ in range(len(extra["schedule"]))
             ]
         )
+        start_frame = chunk * self._frames_per_chunk
+        if self._capture is not None:
+            self._capture.chunk_inputs(
+                state.request_id,
+                chunk,
+                poses=poses,
+                intrinsics=intrinsics,
+                condition=condition,
+                noise=noise,
+                start_frame=start_frame,
+            )
         prep = self.runtime.launch_prep(
-            start_frame=chunk * self._frames_per_chunk,
+            start_frame=start_frame,
             poses=poses,
             intrinsics=intrinsics,
             noise=noise,
@@ -796,6 +1280,8 @@ class NeuronLingBotWorldPipeline(
         state.extra["chunk_started"] = chunk_started
         # Steps the previous chunk's post_decode already launched (their step calls launch nothing).
         state.extra["launched_steps"] = started.steps if started is not None else 0
+        if started is not None and started.commit is not None:
+            state.extra["queued_commit"] = started.commit
         # The runner's batch bookkeeping only needs host tensors of the right row count; the
         # device latent, condition and noise stay in ``prep`` (no eager device ops per step).
         state.latents = torch.zeros(1, 1)
@@ -862,8 +1348,16 @@ class NeuronLingBotWorldPipeline(
         state.step_index = state.step_in_chunk
 
     def _commit_chunk(self, state) -> torch.Tensor:
-        """Launch the commit pass (in-kernel write); returns the graph's sync handle."""
+        """Launch the commit pass (in-kernel write); returns the graph's sync handle. A commit
+        the previous chunk's post_decode already launched (:meth:`_queue_next_commit`) is used
+        as is."""
         extra = state.extra
+        queued = extra.pop("queued_commit", None)
+        if queued is not None:
+            extra["ctxs"], extra["paged"], done, extra["x0"] = queued
+            extra.pop("x_t", None)
+            extra.pop("flow", None)
+            return done
         # Upstream allocates the chunk's blocks here; the kernel writes them via the indices.
         ctxs, paged = self._history(commit=True)
         extra["ctxs"], extra["paged"] = ctxs, paged
@@ -881,6 +1375,8 @@ class NeuronLingBotWorldPipeline(
     def post_decode(self, state, **kwargs: Any) -> DiffusionOutput:
         del kwargs
         self._require_bound_ar_state()
+        if self._monolithic:
+            return self._post_decode_monolithic(state)
         extra = state.extra
         session = self._ar_sessions[state.request_id]
         chunk = state.chunk_index
@@ -888,16 +1384,24 @@ class NeuronLingBotWorldPipeline(
         last = chunk + 1 >= state.total_chunks
         # Prefetch: the next chunk's host prep and prep graph overlap this chunk's device work
         # when its camera does not wait on a chunk-boundary interaction.
-        if not last and self._camera_known_ahead(state):
+        if not last and chunk + 1 not in session.prefetched and self._camera_known_ahead(state):
             session.prefetched[chunk + 1] = self._launch_chunk(state, chunk + 1)
         t_sync = time.perf_counter()
         self.runtime.synchronize(done)  # the chunk's one host sync
         dit_wait_ms = _ms(t_sync)
+        # Wall time from the chunk's first DiT launch to its sync. Includes host launch gaps and,
+        # on the early-start path, the tail of the previous chunk's work, so it overstates the
+        # DiT's device time; dit_wait_ms (time blocked in the sync) understates it.
+        dit_ms = _ms(extra["chunk_started"])
         self._ar_diffusion_kv_state.commit_paged_context(self._AR_BRANCH)
         x0 = extra.pop("x0")
+        # The chunk's prep is done with: release it before the next chunks' preps are launched
+        # (the session's model-owned state budgets two chunks' preps).
+        condition_ms = getattr(extra.pop("prep"), "condition_ms", 0.0)
         inputs = extra["inputs"]
         payload: dict[str, Any] = {}
         decoding = inputs.output_type != "latent" and is_output_rank()
+        vae_latents = None
         if inputs.output_type == "latent":
             payload = {"latents": x0.cpu()}
         elif decoding:
@@ -905,12 +1409,19 @@ class NeuronLingBotWorldPipeline(
                 mean, std = self._vae_latent_stats(x0.new_zeros(1, device="cpu"))
                 vae_latents = (x0.cpu() * std + mean).to(torch.bfloat16)
                 self._require_aux().submit_latents(state.request_id, chunk, vae_latents, last=last)
+        if self._capture is not None:
+            self._capture.chunk_outputs(state.request_id, chunk, x0=x0, vae_latents=vae_latents)
         # Early emission: start the next chunk's DiT before waiting for this chunk's decode, so
         # this step returns this chunk's pixels (one decode after its DiT, not one DiT period).
         # Needs the next chunk's prep already launched (its camera known ahead).
         early_steps = 0
         if not last and chunk + 1 in session.prefetched:
             early_steps = self._start_next_chunk(state, session, chunk + 1)
+            # With every step of the next chunk launched, its commit follows them on the
+            # device, then the prep of the chunk after it. Both are launched before this
+            # chunk's decode is awaited, so the DiT does not idle behind the decode wait.
+            if early_steps == len(extra["schedule"]):
+                self._queue_next_commit(state, session, chunk + 1)
         row = {"chunk": chunk, "steady": bool(extra["paged"].history_full)}
         if decoding:
             aux = self._require_aux()
@@ -937,15 +1448,21 @@ class NeuronLingBotWorldPipeline(
                 # The next chunk's steps launched before the decode wait (0: a serial decode).
                 "early_steps": early_steps,
                 "dit_wait_ms": dit_wait_ms,
-                "condition_wait_ms": getattr(extra["prep"], "condition_ms", 0.0),
+                "dit_ms": dit_ms,
+                "condition_wait_ms": condition_ms,
                 "chunk_ms": _ms(extra.get("chunk_started", t_sync)),
                 # Wall clock when the step returns (consecutive rows give the engine-side period).
                 "emitted_at": round(time.time(), 4),
             }
         )
+        return self._finish_chunk(state, session, row, payload)
+
+    def _finish_chunk(self, state, session, row: dict, payload: dict) -> DiffusionOutput:
+        """Record the chunk's timing row, advance the session and return the chunk's output."""
+        chunk = state.chunk_index
         self._record_timing(state.request_id, row)
         for key in ("ctxs", "paged", "prep"):
-            extra.pop(key, None)
+            state.extra.pop(key, None)
         session.next_chunk_index += 1
         state.chunk_index += 1
         state.latents = torch.zeros(1, 1)
@@ -967,8 +1484,78 @@ class NeuronLingBotWorldPipeline(
             finished=state.request_denoise_completed,
         )
 
+    def _post_decode_monolithic(self, state) -> DiffusionOutput:
+        """Monolithic serving's chunk end: the chunk's commit, its decode, the next chunk's
+        condition encode (until the fixed point), prep and first denoise step are all queued on
+        the device before rank 0 waits for the decoded frames; nothing else waits on the host.
+
+        Every rank runs this in lockstep (the same launches in the same order). A launch past
+        the runtime's in-flight bound waits for the oldest one, which keeps the queue full.
+        """
+        extra = state.extra
+        session = self._ar_sessions[state.request_id]
+        chunk = state.chunk_index
+        self._commit_chunk(state)
+        # Host bookkeeping only: the next passes read the committed blocks after the commit
+        # graph in the device's queue order.
+        self._ar_diffusion_kv_state.commit_paged_context(self._AR_BRANCH)
+        last = chunk + 1 >= state.total_chunks
+        x0 = extra.pop("x0")
+        # The chunk's prep is done with: release it before the next chunk's prep is launched.
+        condition_ms = getattr(extra.pop("prep"), "condition_ms", 0.0)
+        inputs = extra["inputs"]
+        row: dict[str, Any] = {"chunk": chunk, "steady": bool(extra["paged"].history_full)}
+        payload: dict[str, Any] = {}
+        outs = None
+        if inputs.output_type == "latent":
+            payload = {"latents": x0.cpu()}
+        else:
+            outs = self._launch_decode(state.request_id, x0)
+        # Early emission (as in disaggregated serving): the next chunk's prep and first step are
+        # queued behind the decode before the frames are read back. Needs its camera ahead.
+        prefetch = not last and self._camera_known_ahead(state)
+        early_steps = 0
+        if prefetch:
+            session.prefetched[chunk + 1] = self._launch_chunk(state, chunk + 1)
+            early_steps = self._start_next_chunk(state, session, chunk + 1)
+        if outs is not None:
+            t0 = time.perf_counter()
+            if is_output_rank():
+                with fatal_on_output_rank("the decoded frames' readback"):
+                    payload = {"video": self._frames(outs)}
+            # The host's wait for the chunk's frames (disaggregated serving's decode stall).
+            row["decode_stall_ms"] = _ms(t0)
+        if self._capture is not None:
+            # The decode's input as disaggregated serving submits it, on the output rank for the
+            # captured chunks only (after the readback: the host copy waits for nothing more).
+            vae_latents = None
+            if outs is not None and is_output_rank() and chunk < self._capture.chunks:
+                mean, std = self._vae_latent_stats(x0.new_zeros(1, device="cpu"))
+                vae_latents = (x0.cpu() * std + mean).to(torch.bfloat16)
+            self._capture.chunk_outputs(state.request_id, chunk, x0=x0, vae_latents=vae_latents)
+        if prefetch:
+            # The next condition's fixed-point check (its encode is queued before the next
+            # chunk's prep), then the rest of the next chunk's steps.
+            self._resolve_condition(state.request_id)
+            self._continue_next_chunk(state, session, chunk + 1)
+        row.update(self._monolithic_timings(state.request_id, chunk))
+        if chunk == 0:
+            row["prompt_wait_ms"] = extra["prompt_wait_ms"]
+        row.update(
+            {
+                # The next chunk's steps queued before the frames' readback (the rest follow it).
+                "early_steps": early_steps,
+                "condition_wait_ms": condition_ms,
+                "chunk_ms": _ms(extra.get("chunk_started", time.perf_counter())),
+                "emitted_at": round(time.time(), 4),
+            }
+        )
+        return self._finish_chunk(state, session, row, payload)
+
     def _start_next_chunk(self, state, session, chunk: int) -> int:
-        """Launch ``chunk``'s first denoise steps that fit in the in-flight budget (no waits).
+        """Launch ``chunk``'s first denoise steps: those that fit in the in-flight budget (no
+        waits), or in monolithic serving exactly :data:`_MONOLITHIC_STEPS_BEFORE_READBACK` (a
+        launch past the bound waits for the oldest).
 
         Called after the previous chunk's commit (the passes read the committed history). The
         budget is the same on every DiT rank, so every rank launches the same steps; the
@@ -977,12 +1564,61 @@ class NeuronLingBotWorldPipeline(
         prep = session.prefetched.pop(chunk)
         started = time.perf_counter()
         x_t = flow = None
-        steps = 0
-        while steps < len(state.extra["schedule"]) and self.runtime.free_launch_slots() >= 1:
-            flow, x_t = self._launch_denoise(state, steps, prep, x_t, flow)
-            steps += 1
-        session.started[chunk] = _StartedChunk(prep, x_t, flow, steps, started)
-        return steps
+        count = 0
+        total = len(state.extra["schedule"])
+        steps = _MONOLITHIC_STEPS_BEFORE_READBACK if self._monolithic else None
+        while count < total and (
+            count < steps if steps is not None else self.runtime.free_launch_slots() >= 1
+        ):
+            flow, x_t = self._launch_denoise(state, count, prep, x_t, flow)
+            count += 1
+        session.started[chunk] = _StartedChunk(prep, x_t, flow, count, started)
+        return count
+
+    def _continue_next_chunk(self, state, session, chunk: int) -> int:
+        """Launch the rest of ``chunk``'s denoise steps (after :meth:`_start_next_chunk`)."""
+        started = session.started[chunk]
+        total = len(state.extra["schedule"])
+        while started.steps < total:
+            started.flow, started.x_t = self._launch_denoise(
+                state, started.steps, started.prep, started.x_t, started.flow
+            )
+            started.steps += 1
+        return started.steps
+
+    def _queue_next_commit(self, state, session, chunk: int) -> None:
+        """Launch ``chunk``'s commit pass behind its launched steps, then (camera known ahead)
+        the next chunk's prep, within the in-flight budget; ``chunk``'s post_decode uses them.
+
+        With no free launch slot nothing is launched, and ``chunk``'s post_decode launches its
+        commit itself (as does a repeated call: the commit is launched once). Without a slot
+        left for the prep, the next chunk's prep is launched by ``chunk``'s post_decode as
+        usual. The host bookkeeping runs in the same order as without it: the previous chunk's
+        commit is recorded (post_decode) before ``chunk``'s committing context is taken.
+        """
+        started = session.started.get(chunk)
+        if started is None or started.commit is not None or self.runtime.free_launch_slots() < 1:
+            return
+        extra = state.extra
+        ctxs, paged = self._history(commit=True)
+        done, x0 = self.runtime.launch_commit(
+            started.prep, paged, extra["text_kv"], extra["constants"], started.x_t, started.flow
+        )
+        ctxs[0].forward_ctx.mark_written_in_kernel()
+        started.commit = (ctxs, paged, done, x0)
+        following = chunk + 1
+        # The prep takes the following chunk's camera now, one chunk earlier than the
+        # post_decode prefetch would. Only a recorded or scripted camera gets here, and live
+        # camera input with one is rejected at the next chunk's launch (now ``following + 1``).
+        # Its condition is the encoder's (from the source image, encoded ahead from session
+        # open), not client input.
+        if (
+            following < state.total_chunks
+            and following not in session.prefetched
+            and self.runtime.free_launch_slots() >= 1
+            and self._camera_known_ahead(state)
+        ):
+            session.prefetched[following] = self._launch_chunk(state, following)
 
     def _record_timing(self, request_id: str, row: dict) -> None:
         if not is_output_rank():

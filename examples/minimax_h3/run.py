@@ -6,12 +6,16 @@ The checkpoint is guidance-distilled, so there is no guidance scale or negative 
 Usage:
     python examples/minimax_h3/run.py                      # 768x1344, 124 frames, 50 steps
     python examples/minimax_h3/run.py --num-frames 22 --num-inference-steps 6
+    python examples/minimax_h3/run.py \
+        --stage-config examples/minimax_h3/minimax_h3_stage_single_device.yaml  # one trn2 device
 """
 
 import argparse
 import os
+import time
 
 import torch
+import yaml
 
 import vllm_omni_neuron.bootstrap  # noqa: F401  isort: skip  must precede vllm imports
 from diffusers.utils import encode_video
@@ -45,9 +49,17 @@ parser.add_argument(
 parser.add_argument("--num-inference-steps", type=int, default=50)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--output", type=str, default="minimax_h3_output.mp4")
+parser.add_argument(
+    "--repeat", type=int, default=1, help="generate the video this many times in one process"
+)
 args = parser.parse_args()
 
-env_profiles.apply(env_profiles.WAN22_T2V, env_profiles.thread_limits(8))
+with open(args.stage_config) as handle:
+    _stage = yaml.safe_load(handle)["stages"][0]
+env_profiles.apply(
+    env_profiles.WAN22_T2V,
+    env_profiles.thread_limits(_stage["engine_args"]["parallel_config"]["tensor_parallel_size"]),
+)
 
 
 def main():
@@ -66,9 +78,12 @@ def main():
         seed=args.seed,
     )
     try:
-        result = omni.generate({"prompt": args.prompt}, params)[0]
-        # (1, T, H, W, C) uint8.
-        video = result.images[0]
+        for request in range(args.repeat):
+            start = time.perf_counter()
+            result = omni.generate({"prompt": args.prompt}, params)[0]
+            # (1, T, H, W, C) uint8.
+            video = result.images[0]
+            print(f"request {request + 1}/{args.repeat}: {time.perf_counter() - start:.2f} s")
         # uint8 (T, H, W, C) frames: as PIL images, encode_video writes them unchanged.
         encode_video(
             [Image.fromarray(frame) for frame in video[0]],

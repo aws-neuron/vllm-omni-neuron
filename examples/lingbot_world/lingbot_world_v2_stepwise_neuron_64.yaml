@@ -1,0 +1,61 @@
+# LingBot-World-V2 14B causal-fast on 64 cores of one trn2.48xlarge or trn3.48xlarge at LNC 1
+# (NEURON_LOGICAL_NC_CONFIG=1): every component on the DiT's cores, back to back.
+#
+# The same stepwise serving (/v1/realtime/video) as lingbot_world_v2_stepwise_neuron.yaml (see its
+# header), with monolithic serving: the role entries (model_config.lingbot_aux.roles) list the
+# DiT's own devices 0-63, so no role workers start and ENCODE and DECODE run in the pipeline on
+# the DiT's 64 ranks, sequentially with the DiT (role entries on other cores, as in the 80-core
+# example, serve disaggregated, on role workers beside the DiT). Per chunk the DiT's commit, the
+# chunk's 3 decode frames, the next chunk's condition encode (until the encoder's fixed point),
+# its prep and its first denoise step are queued on the device before rank 0 reads the decoded
+# frames back; every hand-off (latents, condition, UMT5 output) stays on the device.
+#
+# Placement (64 cores):
+#   DENOISE  the DiT, TP8 x CP8 = this stage's 64 ranks (devices 0-63)
+#   ENCODE   text: UMT5 TP64 (once per prompt); condition: the streaming condition encoder on
+#            the VAE's 8 x 8 grid (the 60 latent rows padded to 64)
+#   DECODE   the streaming VAE decode on the same grid, with row / column halo exchanges
+# On the DiT's devices the [8, 8] grid on all 64 devices with UMT5 TP64 is the device-validated
+# one; role entries on part of the DiT's devices are refused (UMT5 and the VAE on some of the
+# DiT's cores do not fit in device memory beside the DiT's K/V pool).
+
+pipeline: lingbot_world
+# The LingBot executor: it starts no role workers when the roles are on the DiT's devices.
+distributed_executor_backend: vllm_omni_neuron.diffusion.models.lingbot_world.executor.LingBotWorldExecutor
+# single-stage pipeline: no next-stage processor (the deploy validator rejects the default true)
+async_chunk: false
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    devices: "0-63"
+    max_num_seqs: 1
+    model_class_name: LingBotWorldCausalDMDPipeline
+    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    step_execution: true
+    streaming_output: true
+    parallel_config:
+      tensor_parallel_size: 8
+      ulysses_degree: 8
+    default_sampling_params:
+      num_inference_steps: 4
+      output_type: pil
+      extra_args:
+        flow_shift: 5.0
+    model_config:
+      ar_diffusion_height: 480
+      ar_diffusion_width: 832
+      lingbot_aux:
+        roles:
+          text:
+            devices: "0-63"
+            parallel_config:
+              tensor_parallel_size: 64
+          condition:
+            devices: "0-63"
+            model_config:
+              lingbot_vae_grid: [8, 8]
+          decode:
+            devices: "0-63"
+            model_config:
+              lingbot_vae_grid: [8, 8]

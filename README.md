@@ -116,8 +116,10 @@ configuration, and trade-offs.
 The plugin uses NKI kernels vendored in this repository for const-max ring
 attention, fused adaptive LayerNorm with FP8 quantization, FP8 QKV
 projection, and FP8 MLP. It also calls kernels from the installed NKI Library
-for other attention, output-projection, and BF16 MLP paths. The vendored
-kernels can be read and adapted for other models.
+for other attention, output-projection, and BF16 MLP paths. Each model keeps
+its own vendored copy under `vllm_omni_neuron/kernels/<model>/`, and a kernel
+that several models use is cloned into each. The vendored kernels can be read
+and adapted for other models.
 
 See the [vendored kernel reference](docs/model-dev/kernels/) for what each
 documented kernel computes, its design decisions, and how to adapt it to
@@ -155,12 +157,13 @@ Start with:
 ## Version
 
 The vLLM Omni Neuron plugin version follows the format
-`<vLLM Omni version>.<plugin version>` (e.g., `0.32.0.0.3.0` means vLLM Omni
-0.32.0, plugin version 0.3.0).
+`<vLLM Omni version>.<plugin version>` (e.g., `0.32.0.0.4.0` means vLLM Omni
+0.32.0, plugin version 0.4.0).
 
 | vLLM Omni Neuron Plugin | vLLM Omni Version | Neuron SDK | Instance Support | Status | Documentation |
 |---|---|---|---|---|---|
-| 0.32.0.0.3.0 (latest) | 0.32.0 | 2.34 | Trn2, Trn3 | Beta | [Repository docs](docs/) |
+| 0.32.0.0.4.0 (latest) | 0.32.0 | 2.34.1 | Trn2, Trn3 | Beta | [Repository docs](docs/) |
+| 0.32.0.0.3.0 | 0.32.0 | 2.34 | Trn2, Trn3 | Beta | [vLLM Omni Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/index.html) |
 | 0.29.0.0.2.0 | 0.29.0rc1 | 2.33 | Trn2, Trn3 | Beta | [vLLM Omni Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/index.html) |
 | 0.24.0.0.1.0 | 0.24.0 | 2.32 | Trn2, Trn3 | Beta | [vLLM Omni Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/index.html) |
 

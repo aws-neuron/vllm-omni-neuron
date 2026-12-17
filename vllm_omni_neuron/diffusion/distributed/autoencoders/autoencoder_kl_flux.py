@@ -20,7 +20,10 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     GridSpec,
 )
 
-from vllm_omni_neuron.diffusion.distributed.autoencoders.autoencoder_kl_wan import NkiConv2d
+from vllm_omni_neuron.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+    NkiConv2d,
+    _use_vae_nki_attention,
+)
 from vllm_omni_neuron.diffusion.distributed.autoencoders.vae_executor import (
     NeuronDistributedVaeExecutor,
     decoder_tile_geometry,
@@ -62,7 +65,7 @@ class _NeuronGroupNorm(nn.GroupNorm):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self._can_use_kernel(x):
-            from vllm_omni_neuron.diffusion.models.flux.kernels.group_norm import (
+            from vllm_omni_neuron.kernels.flux.group_norm import (
                 flux_group_norm_fwd,
             )
             from vllm_omni_neuron.lite_compat import wrap_nki_kernel
@@ -132,7 +135,7 @@ def _as_nki_conv(conv: nn.Conv2d) -> None:
 
 
 class _NeuronVaeAttnProcessor:
-    """Single-head mid-block attention as diffusers ``AttnProcessor2_0``, NKI on Neuron."""
+    """Single-head mid-block attention as diffusers ``AttnProcessor2_0``, with the NKI kernel."""
 
     def __call__(
         self,
@@ -150,7 +153,7 @@ class _NeuronVaeAttnProcessor:
         query = attn.to_q(hidden_states)
         key = attn.to_k(hidden_states)
         value = attn.to_v(hidden_states)
-        if query.device.type == "neuron":
+        if _use_vae_nki_attention(query):
             out = vae_nki_attn(
                 (query * attn.scale).contiguous(), key.contiguous(), value.contiguous()
             )

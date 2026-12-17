@@ -111,7 +111,7 @@ def _ltx2_ring_attend(query, key, value, replica_groups, num_workers, scale):
     The kernel rings K/V across the SP group and requires ``head_dim=128``.
     The input is ``[B, local_S, H, D]``. The output is ``[B, H, local_S, D]``.
     """
-    from vllm_omni_neuron.kernels.nkilib.experimental.attention.ring_attention_const_max_fwd import (
+    from vllm_omni_neuron.kernels.ltx2.nkilib.experimental.attention.ring_attention_const_max_fwd import (
         ring_attention_const_max_fwd,
     )
 

@@ -94,12 +94,17 @@ def _lnc() -> int:
     return int(_envs.NEURON_LOGICAL_NC_CONFIG or 2)
 
 
-def _use_vae_nki_attention() -> bool:
-    """Mid-block attention on device: the NKI kernel (attention_cte) or the compiler path.
+def _use_vae_nki_attention(x: torch.Tensor) -> bool:
+    """Whether mid-block attention runs the NKI kernel (attention_cte) on ``x``.
 
-    LNC 2 uses the kernel; LNC 1 takes the compiler path by design (the kernel is validated
-    at LNC 2 only). The decision is recorded once through ``record_kernel_choice``.
+    The kernel runs where ``can_run_kernel`` allows it and at LNC 2. LNC 1 takes the compiler
+    path by design (the kernel is validated at LNC 2 only). The decision is recorded once
+    through ``record_kernel_choice``.
     """
+    from vllm_omni_neuron.diffusion.device import can_run_kernel
+
+    if not can_run_kernel(x):
+        return record_kernel_choice("vae_attention", False, device_reason(x))
     if _lnc() != 2:
         return record_kernel_choice(
             "vae_attention", False, "LNC 1 not validated for attention_cte", by_design=True
@@ -409,6 +414,24 @@ def _tail_cache(x):
     return x[:, :, -CACHE_T:, :, :].clone()
 
 
+def first_frame_caches(feat_cache, templates):
+    """A session's caches after its first frame ran on ``None`` (zero) history.
+
+    With no history, a layer caches only the frames it saw (or nothing, where it skips its
+    temporal convolution on the first frame). The zero-initialized caches the next frame
+    expects hold zeros there, so each entry is front-padded with zero frames to its
+    template's shape (``None``: all zeros).
+    """
+    out = []
+    for cache, ref in zip(feat_cache, templates, strict=True):
+        if cache is None:
+            cache = torch.zeros_like(ref)
+        elif cache.shape[2] < ref.shape[2]:
+            cache = F.pad(cache, (0, 0, 0, 0, ref.shape[2] - cache.shape[2], 0))
+        out.append(cache)
+    return out
+
+
 class WanCausalConv3d(nn.Conv3d):
     r"""
     A custom 3D causal convolution layer with feature caching support.
@@ -529,22 +552,45 @@ class WanCausalConv3d(nn.Conv3d):
     # halo (attached on the host), so only time is padded.
     _input_haloed = False
 
+    def _no_history_single_frame(self, x, cache_x) -> bool:
+        """Whether only the last temporal tap sees a nonzero frame: one frame with no history.
+
+        The causal padding then puts ``kernel_t - 1`` zero frames before it, so the
+        ``(kernel_t, k, k)`` convolution equals the ``(1, k, k)`` convolution with the last
+        temporal slice of the filters (exact: the dropped taps multiply zeros). This is a
+        session's first frame, whose history is zero; it avoids the temporal concatenation,
+        which the compiler lowers to per-pixel transposes at one frame. Only the spatially
+        sharded paths (sharded or input-haloed convolutions) take it: the single-device
+        encode and decode pass zero caches, not ``None``.
+        """
+        return (
+            cache_x is None
+            and (self._input_haloed or self._spatial_shard is not None)
+            and x.shape[2] == 1
+            and self.stride[0] == 1
+            and self._padding[4] == self.kernel_size[0] - 1 > 0
+        )
+
     def forward(self, x, cache_x=None):
         padding = list(self._padding)
-        if cache_x is not None and self._padding[4] > 0:
+        weight = self.weight
+        if self._no_history_single_frame(x, cache_x):
+            weight = self.weight[:, :, -1:]
+            padding[4] = 0
+        elif cache_x is not None and self._padding[4] > 0:
             x = torch.cat([cache_x, x], dim=2)
             padding[4] -= cache_x.shape[2]
 
         if self._input_haloed:
             x = F.pad(x, (0, 0, 0, 0, padding[4], padding[5]))
-            return F.conv3d(x, self.weight, self.bias, self.stride)
+            return F.conv3d(x, weight, self.bias, self.stride)
 
         if self._spatial_shard is not None:
             # Exact sharded conv: exchange the spatial halo (after the temporal cache
             # prepend, so cached frames' edges travel too), then pad time only.
             x = self._spatial_shard.halo(x, self._padding[0])
             x = F.pad(x, (0, 0, 0, 0, padding[4], padding[5]))
-            return F.conv3d(x, self.weight, self.bias, self.stride)
+            return F.conv3d(x, weight, self.bias, self.stride)
 
         nki_out = self._maybe_nki_forward(x, padding)
         if nki_out is not None:
@@ -878,7 +924,9 @@ class WanAttentionBlock(nn.Module):
         if self._spatial_shard is not None:
             # Global over the frame: gather the full frame, attend, keep this block.
             ctx = self._spatial_shard
-            return ctx.select_block(self._forward_full(ctx.gather_full(x)))
+            # A padded frame attends over its real rows only.
+            full = ctx.crop_rows(ctx.gather_full(x))
+            return ctx.select_block(ctx.pad_rows(self._forward_full(full)))
         return self._forward_full(x)
 
     def _forward_full(self, x):
@@ -900,12 +948,13 @@ class WanAttentionBlock(nn.Module):
         qkv = qkv.permute(1, 0, 3, 2).contiguous()
         q, k, v = qkv.unbind(0)
 
-        if x.device.type == "neuron" and not _use_vae_nki_attention():
+        use_kernel = _use_vae_nki_attention(x)
+        if x.device.type == "neuron" and not use_kernel:
             # Compiler attention: explicit fp32 scores/softmax (not F.sdpa, which has a
             # known NaN bug at non-power-of-2 sequence lengths on this backend).
             scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * self.scale
             out = torch.matmul(torch.softmax(scores, dim=-1), v.float()).to(q.dtype)
-        elif x.device.type == "neuron":
+        elif use_kernel:
             # Keep scale based on the real Wan attention dim C.
             q = (q * self.scale).contiguous()
             k = k.contiguous()
@@ -1121,8 +1170,29 @@ class WanEncoder3d(nn.Module):
 
         self.gradient_checkpointing = False
 
-    def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
-        if feat_cache is not None:
+    def cache_slots_before(self, block: int) -> int:
+        """The number of ``feat_cache`` slots that ``conv_in`` and ``down_blocks[:block]`` use."""
+        slots = 1
+        for layer in self.down_blocks[:block]:
+            if isinstance(layer, WanResidualBlock):
+                slots += 2
+            elif isinstance(layer, WanResample) and layer.mode == "downsample3d":
+                slots += 1
+            elif not (isinstance(layer, WanResample) or isinstance(layer, WanAttentionBlock)):
+                raise NotImplementedError(f"no cache-slot count for {type(layer).__name__}")
+        return slots
+
+    def forward(
+        self, x, feat_cache=None, feat_idx=None, first_chunk=False, start_block=0, end_block=None
+    ):
+        """Runs ``down_blocks[start_block:end_block + 1]`` (a segment of the encoder).
+
+        ``start_block > 0``: ``x`` is the input of ``down_blocks[start_block]`` (``conv_in``
+        and the earlier blocks are not run, and ``feat_idx`` must start at their slots' end,
+        :meth:`cache_slots_before`). ``end_block``: return ``down_blocks[end_block]``'s output
+        (the mid block and the head are not run); ``None`` runs to the end.
+        """
+        if start_block == 0 and feat_cache is not None:
             idx = feat_idx[0]
             cache_x = _tail_cache(x)
             if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
@@ -1131,7 +1201,7 @@ class WanEncoder3d(nn.Module):
             x = self.conv_in(x, feat_cache[idx])
             feat_cache[idx] = cache_x
             feat_idx[0] += 1
-        else:
+        elif start_block == 0:
             x = self.conv_in(x)
 
         ## downsamples
@@ -1139,7 +1209,9 @@ class WanEncoder3d(nn.Module):
         # only to layers that accept it: WanResidualDownBlock (wan2.2 residual path)
         # and WanResample (wan2.1 non-residual downsample3d). Plain WanResidualBlock
         # / WanAttentionBlock layers are frame-local and take no first_chunk arg.
-        for layer in self.down_blocks:
+        for index, layer in enumerate(self.down_blocks):
+            if index < start_block:
+                continue
             if feat_cache is not None:
                 if isinstance(layer, (WanResidualDownBlock, WanResample)):
                     x = layer(x, feat_cache=feat_cache, feat_idx=feat_idx, first_chunk=first_chunk)
@@ -1147,6 +1219,8 @@ class WanEncoder3d(nn.Module):
                     x = layer(x, feat_cache=feat_cache, feat_idx=feat_idx)
             else:
                 x = layer(x)
+            if index == end_block:
+                return x
 
         ## middle
         x = self.mid_block(x, feat_cache=feat_cache, feat_idx=feat_idx)
@@ -2676,10 +2750,7 @@ class DistributedAutoencoderKLWan(NeuronAutoencoderKLWan, DistributedVaeMixin):
         time = []
         for k in range(len(task.tensor)):
             frame = task.tensor[k]
-            compiled_decoder = (
-                self._compiled_decoder_first if k == 0 else self._compiled_decoder_rest
-            )
-            result = compiled_decoder(frame, *feat_map, first_chunk=(k == 0))
+            result = self._decoder_graph(k == 0)(frame, *feat_map, first_chunk=(k == 0))
             await_device_tensor(result[0])
             time.append(result[0])
             feat_map = list(result[1:])

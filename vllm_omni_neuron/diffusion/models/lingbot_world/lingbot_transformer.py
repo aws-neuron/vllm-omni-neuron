@@ -24,7 +24,8 @@ broadcast. Cross-attention K/V of the 512 text tokens are projected once per pro
 Reuses the Neuron Wan2.2 leaves: the fused QKV CTE kernel (projection, across-heads Q/K RMSNorm
 and rotate-half RoPE in one launch, Q/K lanes de-interleaved at load like
 ``WanSelfAttentionBF16Fused``), cross-attention, the NKI MLP and o-proj kernels and the fused AdaLN
-kernel. The paged pool holds K in that de-interleaved lane order.
+kernel. The paged pool holds K in that de-interleaved lane order. The vendored QKV CTE and AdaLN
+kernels run from LingBot's own copy (``vllm_omni_neuron/kernels/lingbot_world``), not Wan2.2's.
 
 Context parallelism (rank = cp_rank * tp_size + tp_rank): the chunk's video and camera tokens and
 the RoPE tables are split contiguously along the sequence over the CP group; per-token modules run
@@ -85,13 +86,65 @@ from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import (
     WanCrossAttention,
     WanSelfAttentionBF16Fused,
     _can_use_wan_bf16_fused_qkv,
-    _wan_bf16_fused_qkv,
 )
 from vllm_omni_neuron.diffusion.quantization.adaln_kernels import adaln_modulate
+from vllm_omni_neuron.kernels.lingbot_world import qkv_shim as _qkv_shim
+from vllm_omni_neuron.lite_compat import wrap_nki_kernel
 
-# Build the BF16 QKV launcher at import, before the compile: the compiled forward must only read
-# it (see the launcher note in cp_attention.py).
-from vllm_omni_neuron.kernels import qkv_shim  # noqa: F401
+# LingBot's BF16 QKV shim at the configured LNC (1 or 2), from LingBot's vendored copy. Build the
+# launcher at import, before the compile: the compiled forward must only read it (see the launcher
+# note in cp_attention.py).
+_bf16_qkv_launch = wrap_nki_kernel(_qkv_shim.torch_compatible_bf16_qkv, supported_lnc=(1, 2))
+
+
+def _load_adaln_kernel():
+    """LingBot-World's vendored ``adaln_quant`` module, for ``adaln_modulate``.
+
+    The bridge calls this on its kernel path only, so the import stays lazy.
+    """
+    from vllm_omni_neuron.kernels.lingbot_world.nkilib.experimental.norm import adaln_quant
+
+    return adaln_quant
+
+
+def _bf16_fused_qkv(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    *,
+    num_heads: int,
+    head_dim: int,
+    norm_eps: float,
+    replica_groups,
+) -> torch.Tensor:
+    """Run the BF16 QKV projection, across-heads Q/K RMSNorm (TP all-reduce) and RoPE in one kernel.
+
+    The same launch as Wan2.2's ``_wan_bf16_fused_qkv``, on LingBot's vendored copy of the kernel.
+    ``_can_use_wan_bf16_fused_qkv`` gates it. ``cos_cache`` / ``sin_cache`` are the rotate-half
+    ``[B, S, head_dim]`` tables. The kernel runs at LNC 1 or LNC 2.
+    """
+    return _bf16_qkv_launch(
+        hidden=hidden,
+        qkv_weights=weight,
+        bias=bias,
+        d_head=head_dim,
+        num_q_heads=num_heads,
+        num_kv_heads=num_heads,
+        output_layout=_qkv_shim.QKVOutputLayout.BSD,
+        fused_rope=True,
+        cos_cache=cos_cache,
+        sin_cache=sin_cache,
+        qk_norm_pre_rope_q_norm=_qkv_shim.NormType.RMS_NORM_ACROSS_HEADS,
+        qk_norm_pre_rope_k_norm=_qkv_shim.NormType.RMS_NORM_ACROSS_HEADS,
+        qk_norm_pre_rope_eps=norm_eps,
+        qk_norm_pre_rope_q_gamma=q_gamma,
+        qk_norm_pre_rope_k_gamma=k_gamma,
+        replica_groups=replica_groups,
+    )
 
 
 def _load_in_fp32(*params: nn.Parameter) -> None:
@@ -107,6 +160,24 @@ def _load_in_fp32(*params: nn.Parameter) -> None:
 def loads_in_fp32(param: nn.Parameter) -> bool:
     """Whether :func:`_load_in_fp32` marked ``param``."""
     return getattr(param, "load_in_fp32", False)
+
+
+def _shape_checked_loader(
+    loader: SafetensorsWeightLoader, name: str, shape: tuple[int, ...]
+) -> SafetensorsWeightLoader:
+    """``loader``, raising if a checkpoint tensor of parameter ``name`` does not have the full
+    ``shape`` that the config gives."""
+
+    def transform(slices, rank):
+        actual = [tuple(sl.get_shape()) for sl in slices]
+        if any(s != shape for s in actual):
+            raise ValueError(
+                f"LingBot checkpoint tensors of {name} have shapes {actual}; the transformer "
+                f"config gives {shape}"
+            )
+        return loader.load(slices, rank)
+
+    return SafetensorsWeightLoader(transform=transform)
 
 
 def _fused_col_weight_loader(part_size: int, num_parts: int) -> SafetensorsWeightLoader:
@@ -420,7 +491,14 @@ def residual_norm(
 
     if cam is None:
         if residual is None:
-            return adaln_modulate(hidden, _row(mul), _row(add), eps=eps, norm_type="layer_norm")
+            return adaln_modulate(
+                hidden,
+                _row(mul),
+                _row(add),
+                eps=eps,
+                norm_type="layer_norm",
+                load_kernel=_load_adaln_kernel,
+            )
         return adaln_modulate(
             hidden,
             _row(mul),
@@ -429,6 +507,7 @@ def residual_norm(
             norm_type="layer_norm",
             residual=residual,
             gate=_gate(gate),
+            load_kernel=_load_adaln_kernel,
         )
     # norm3: the gated residual add with the per-token camera modulation and no norm, then the
     # affine LayerNorm of the modulated stream.
@@ -436,7 +515,9 @@ def residual_norm(
     cam_mul = (1.0 + scale.float()).to(dtype).contiguous()
     cam_add = shift.to(dtype).contiguous()
     if residual is None:
-        stream = adaln_modulate(hidden, cam_mul, cam_add, eps=eps, norm_type="none")
+        stream = adaln_modulate(
+            hidden, cam_mul, cam_add, eps=eps, norm_type="none", load_kernel=_load_adaln_kernel
+        )
     else:
         _, stream = adaln_modulate(
             hidden,
@@ -446,8 +527,16 @@ def residual_norm(
             norm_type="none",
             residual=residual,
             gate=_gate(gate),
+            load_kernel=_load_adaln_kernel,
         )
-    out = adaln_modulate(stream, _row(mul), _row(add), eps=eps, norm_type="layer_norm")
+    out = adaln_modulate(
+        stream,
+        _row(mul),
+        _row(add),
+        eps=eps,
+        norm_type="layer_norm",
+        load_kernel=_load_adaln_kernel,
+    )
     return stream, out
 
 
@@ -595,7 +684,7 @@ class LingBotSelfAttention(WanSelfAttentionBF16Fused):
             num_heads=self.num_heads,
             head_dim=self.head_dim,
         ):
-            qkv = _wan_bf16_fused_qkv(
+            qkv = _bf16_fused_qkv(
                 hidden_states,
                 self.qkv_proj_weight,
                 self.qkv_proj_bias.unsqueeze(0),
@@ -891,6 +980,9 @@ def _patchify(x: torch.Tensor, patch_size) -> torch.Tensor:
     return x.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(B, -1, C * p_t * p_h * p_w)
 
 
+_CHECKPOINT_WIDTHS = {"num_attention_heads": 40, "text_dim": 4096, "ffn_dim": 13824}
+
+
 class LingBotTransformer3DModel(nn.Module):
     """Neuron LingBot-World-V2 causal DiT. See the module docstring."""
 
@@ -925,6 +1017,8 @@ class LingBotTransformer3DModel(nn.Module):
         self.freq_dim = freq_dim
         self.out_channels = out_channels
         self.head_dim = attention_head_dim
+        self.text_dim = text_dim
+        self.ffn_dim = ffn_dim
         self.sink_size = sink_size
         self.num_frames_per_block = num_frames_per_block
         self.sliding_window_num_frames = sliding_window_num_frames
@@ -978,21 +1072,19 @@ class LingBotTransformer3DModel(nn.Module):
         num_layers: int | None = None,
         latent_size: tuple[int, int] = (60, 104),
     ):
-        """Build from ``transformer/config.json``, enforcing the checkpoint contract.
+        """Build from ``transformer/config.json``, enforcing the causal-fast checkpoint's layout.
 
+        The layout keys must hold the causal-fast values. The widths (attention heads, text and
+        FFN dims) come from the config, default to the 14B checkpoint's, and must match the
+        checkpoint's tensor shapes (:meth:`width_shapes`, checked by :meth:`load_weights`).
         ``latent_size``: the latent (height, width) the DiT runs at (480p by default); it fixes
         the chunk's token count, which the sequence parallelism is set up for."""
-        # The checkpoint contract of the causal-fast diffusers transformer (upstream vLLM-Omni
-        # enforces the same values in CausalLingBotWorldTransformer3DModel.from_config).
         checkpoint_contract = {
             "patch_size": (1, 2, 2),
-            "num_attention_heads": 40,
             "attention_head_dim": 128,
             "in_channels": 36,
             "out_channels": 16,
-            "text_dim": 4096,
             "freq_dim": 256,
-            "ffn_dim": 13824,
             "cross_attn_norm": True,
             "eps": 1e-6,
             "image_dim": None,
@@ -1023,7 +1115,7 @@ class LingBotTransformer3DModel(nn.Module):
         model = cls(**kwargs, latent_size=tuple(latent_size))
         # The checkpoint config, as upstream's ``transformer.config`` (the pipeline's request
         # validation and cache spec read it).
-        resolved = {**checkpoint_contract, "num_layers": 40, **kwargs}
+        resolved = {**checkpoint_contract, **_CHECKPOINT_WIDTHS, "num_layers": 40, **kwargs}
         resolved["patch_size"] = tuple(resolved["patch_size"])
         model.config = SimpleNamespace(**resolved)
         return model
@@ -1371,6 +1463,19 @@ class LingBotTransformer3DModel(nn.Module):
             m[f"c2ws_hidden_states.layer{layer}_bias"] = f"c2ws_hidden_states_layer{layer}.bias"
         return m
 
+    def width_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Full checkpoint tensor shape of each parameter whose shape the config widths fix:
+        the model dim (heads x head dim), the text dim and the FFN dim."""
+        dim = self.dim
+        shapes = {
+            "patch_embedding.weight": (dim, self.patch_embedding.in_channels, *self.patch_size),
+            "text_embedding.0.weight": (dim, self.text_dim),
+        }
+        for i in range(self.num_layers):
+            shapes[f"blocks.{i}.self_attn.qkv_proj_weight"] = (dim, dim)
+            shapes[f"blocks.{i}.ffn.up_proj_weight"] = (self.ffn_dim, dim)
+        return shapes
+
     def load_weights(
         self,
         model_name_or_path: str,
@@ -1390,11 +1495,13 @@ class LingBotTransformer3DModel(nn.Module):
         # The loader casts every tensor to its parameter's dtype unless dtype_override names
         # it, so the FP32-marked parameters are named there (a cast model holds them in BF16).
         fp32 = {name: torch.float32 for name, p in self.named_parameters() if loads_in_fp32(p)}
+        widths = self.width_shapes()
         for name, param in self.named_parameters():
             dtype = fp32.get(name, param.dtype)
-            set_weight_loader(
-                param, cast_weight_loader(get_weight_loader(param), dtype, name, logged_casts)
-            )
+            loader = cast_weight_loader(get_weight_loader(param), dtype, name, logged_casts)
+            if name in widths:
+                loader = _shape_checked_loader(loader, name, widths[name])
+            set_weight_loader(param, loader)
         result = checkpoint.load_sharded_pipelined(
             tp_rank, self.tp_size, self, mappings, device, dtype_override=fp32
         )

@@ -11,6 +11,7 @@ Tasks: ``t2va``, and ``fl2va`` with a first keyframe (``multi_modal_data["image"
 (``multi_modal_data["last_image"]``) or both.
 """
 
+import contextlib
 import itertools
 import json
 import logging
@@ -276,16 +277,34 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         # Only a keyframe request reads it, so a t2va deployment needs no ``processor``.
         self._processor = None
         self._resize_keyframes = MiniMaxH3ModularPipeline(blocks=MiniMaxH3ResizeStep())
+        model_config = dict(od_config.model_config or {})
+        # Pipeline-level options (not DiT config fields); see the single-device notes in
+        # MiniMaxH3Config and NeuronQwen3VLTextModel.
+        stream_layers = int(model_config.pop("text_encoder_stream_layers", 0) or 0)
+        host_weights_dir = model_config.pop("host_weights_dir", None)
+        self._host_weights_dir = host_weights_dir
+        # One device: the video decoder (4.85 GB, replicated) does not fit beside the DiT and
+        # its per-block graphs' DMA rings, so it lives on the host and the last
+        # `vae_swap_dit_blocks` DiT blocks move out while it decodes (see _swap_for_decode).
+        self._vae_swap_dit_blocks = int(model_config.pop("vae_swap_dit_blocks", 0) or 0)
+        self._swap = None
+        # The video decoder's 36 ViT blocks on fused NKI kernels (qkv_cte with QK RMSNorm and
+        # RoPE, attention_cte, output_projection_cte, mlp_cte); see minimax_h3_vit_block.
+        self._vae_fused_vit = bool(model_config.pop("vae_fused_vit", False))
         # The TP group, not WORLD: under CP the world is tp * cp, which the vision tower's 16
         # heads do not divide.
         self.text_encoder = NeuronQwen3VLTextEncoder(
-            model_path=model, dtype=self.dtype, tp_group=get_tp_group().device_group
+            model_path=model,
+            dtype=self.dtype,
+            tp_group=get_tp_group().device_group,
+            stream_layers=stream_layers,
+            host_weights_dir=host_weights_dir,
         )
 
         cfg = DiffusersMiniMaxH3Transformer3DModel.load_config(
             model, subfolder="transformer", local_files_only=local_files_only
         )
-        cfg.update(od_config.model_config or {})
+        cfg.update(model_config)
         quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
         # Built in the loader's default dtype and not cast: a cast would round the FP32
         # rope.inv_freq buffer to BF16 before load_weights promotes it back.
@@ -324,8 +343,12 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
             if vae_group is not None:
                 self.vae.init_distributed(group=vae_group)
                 self.vae.set_parallel_size(vae_ranks)
-                # The device merge returns the frames already quantized.
-                self.vae.frame_fn = _quantize_frames
+                if self._vae_swap_dit_blocks:
+                    # One device: rank 0 stitches the tiles on the host (see merge_on_device).
+                    self.vae.merge_on_device = False
+                else:
+                    # The device merge returns the frames already quantized.
+                    self.vae.frame_fn = _quantize_frames
         self._vae_ranks = vae_ranks
         # Off rank 0 when there are other ranks: rank 0's HBM goes to the video VAE merge.
         num_audio_ranks = min(dist.get_world_size() - 1, MAX_AUDIO_WINDOWS)
@@ -348,11 +371,37 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         self._collect_perf = bool(os.environ.get("WORKLOAD_OUTPUT_RW"))
 
     def to(self, *args, **kwargs):
-        """Move the text encoder, transformer and, on the ranks that hold them, the VAEs."""
-        for module in (self.text_encoder, self.transformer, self.vae, self.audio_vae):
+        """Move the text encoder, transformer and, on the ranks that hold them, the VAEs. With
+        ``vae_swap_dit_blocks`` the video VAE stays on the host until a decode (see
+        ``_swap_for_decode``)."""
+        modules = [self.text_encoder, self.transformer, self.audio_vae]
+        if not self._vae_swap_dit_blocks:
+            modules.append(self.vae)
+        for module in modules:
             if module is not None:
                 module.to(*args, **kwargs)
         return self
+
+    def _swap_for_decode(self):
+        """``vae_swap_dit_blocks``: a context that moves the DiT's last blocks out and the VAE
+        in, and back after. Both directions read from host copies taken once (file-backed with
+        ``host_weights_dir``), so leaving the device copies nothing back."""
+        from vllm_omni_neuron.diffusion.models.minimax_h3.host_weights import HostSwap
+
+        if self._swap is None:
+            blocks = list(self.transformer.transformer_blocks)[-self._vae_swap_dit_blocks :]
+            rank, world = dist.get_rank(), dist.get_world_size()
+            tag = os.path.basename(os.path.abspath(self.od_config.model))
+            directory = self._host_weights_dir
+            dit = HostSwap(blocks, self.device, directory, f"minimax_h3_dit_{tag}_r{rank}of{world}")
+            vae = None
+            if self.vae is not None:
+                # Replicated: every rank maps the same file.
+                vae = HostSwap(
+                    [self.vae], self.device, directory, f"minimax_h3_vae_{tag}", on_device=False
+                )
+            self._swap = (dit, vae)
+        return HostSwap.exchange(*self._swap)
 
     def load_weights(self, weights=None):
         """Load the conditioner, DiT and VAE weights from the model directory."""
@@ -374,6 +423,13 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         self.transformer.load_weights(os.path.join(model_path, "transformer"))
         if self.vae is not None:
             self.vae.load_weights(os.path.join(model_path, "vae"))
+            if self._vae_fused_vit:
+                from vllm_omni_neuron.diffusion.distributed.autoencoders.minimax_h3_vit_block import (
+                    fuse_decoder,
+                )
+
+                with torch.no_grad():
+                    fuse_decoder(self.vae.decoder)
         if self.audio_vae is not None:
             self.audio_vae.load_weights(os.path.join(model_path, "audio_vae"))
 
@@ -552,7 +608,8 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
 
     def block_modulations(self, timestep: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """The blocks' AdaLN projections for ``timestep``: the DiT's own graph (see its
-        ``compile``), one all-gather for all of them."""
+        ``compile``), one all-gather for all of them. With ``adaln_on_host`` they are computed
+        on the host and returned there."""
         return self.transformer.block_modulations(timestep)
 
     def _step_timestep(self, t, audio_t, conditioned: bool) -> torch.Tensor:
@@ -670,10 +727,20 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         coefficients = [step.to(self.device) for step in coefficients]
         step_seconds = []
         previous = None
+        # One device runs within ~1 GB of HBM: one step in flight, from an emptied cache.
+        max_in_flight = 1 if self._vae_swap_dit_blocks else 2
+        if self._vae_swap_dit_blocks:
+            from vllm_omni_neuron.diffusion.models.minimax_h3.host_weights import (
+                release_device_cache,
+            )
+
+            release_device_cache()
         t0 = time.perf_counter()
         for index, timestep in enumerate(timesteps):
-            block_modulations = (
-                cached[index] if cached is not None else self.block_modulations(timestep)
+            # adaln_on_host computes them on the host; to(device) is a no-op otherwise.
+            block_modulations = tuple(
+                m.to(self.device)
+                for m in (cached[index] if cached is not None else self.block_modulations(timestep))
             )
             noise_pred, audio_noise_pred = self.transformer(
                 hidden_states=hidden_states,
@@ -692,14 +759,19 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
                 condition_rows,
                 self.dtype,
             )
-            if previous is not None:
+            if max_in_flight == 1:
+                await_device_tensor(video_rows)
+                step_seconds.append(time.perf_counter() - t0)
+                t0 = time.perf_counter()
+            elif previous is not None:
                 # At most two steps in flight: bounds the Lite runtime's queue of graphs.
                 await_device_tensor(previous)
                 step_seconds.append(time.perf_counter() - t0)
                 t0 = time.perf_counter()
             previous = video_rows
         video_rows, audio_rows = video_rows.cpu(), audio_rows.cpu()
-        step_seconds.append(time.perf_counter() - t0)
+        if max_in_flight > 1:
+            step_seconds.append(time.perf_counter() - t0)
         return video_rows, audio_rows, step_seconds
 
     def unpack_video(self, video_rows, num_latent_frames, latent_height, latent_width):
@@ -797,6 +869,21 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
             return video
         return _to_uint8_frames(video)
 
+    def _decode_frames_swapped(self, latents):
+        """``decode_frames`` around ``_swap_for_decode``; every rank swaps (the DiT is sharded).
+
+        The decoded video is copied to the host inside the swap, and the cache emptied after it,
+        so the decode's activations do not stay behind in Lite's caching allocator and fragment
+        the HBM the next denoise needs."""
+        from vllm_omni_neuron.diffusion.models.minimax_h3.host_weights import (
+            release_device_cache,
+        )
+
+        with self._swap_for_decode():
+            frames = self.decode_frames(latents)
+        release_device_cache()
+        return frames
+
     @torch.no_grad()
     def forward(self, req) -> list[DiffusionOutput]:
         """Generate one video and its soundtrack for one request: encode, denoise the packed
@@ -859,9 +946,17 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         text_encode_seconds = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        conditions = [
-            self.encode_keyframe(keyframe, latent_height, latent_width) for keyframe in keyframes
-        ]
+        # With vae_swap_dit_blocks the video VAE is on the host; swap it in once for every keyframe.
+        swap = (
+            self._swap_for_decode()
+            if keyframes and self._vae_swap_dit_blocks
+            else contextlib.nullcontext()
+        )
+        with swap:
+            conditions = [
+                self.encode_keyframe(keyframe, latent_height, latent_width)
+                for keyframe in keyframes
+            ]
         vae_encode_seconds = time.perf_counter() - t0
 
         layout = MiniMaxH3PrepareLayoutStep.build_packed_sequence(
@@ -933,7 +1028,8 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         audio_first_seconds = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        video = self.decode_frames(
+        decode = self._decode_frames_swapped if self._vae_swap_dit_blocks else self.decode_frames
+        video = decode(
             self.unpack_video(video_rows, num_latent_frames, latent_height, latent_width)
         )
         vae_decode_seconds = time.perf_counter() - t0
@@ -941,6 +1037,14 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
         t0 = time.perf_counter()
         audio = self.decode_audio(audio_rows, num_audio_latents)
         audio_decode_seconds = audio_first_seconds + time.perf_counter() - t0
+        if self._vae_swap_dit_blocks:
+            from vllm_omni_neuron.diffusion.models.minimax_h3.host_weights import (
+                release_device_cache,
+            )
+
+            # One device: the audio decode's cached activations would leave the next request's
+            # denoise short of HBM.
+            release_device_cache()
 
         if not self.is_output_rank:
             return [DiffusionOutput(output=None)]
