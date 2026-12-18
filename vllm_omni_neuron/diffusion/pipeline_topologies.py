@@ -103,3 +103,40 @@ FLUX3_ACTION_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
+# Topology for YuE2-3B text-to-music on Neuron, selected by ``pipeline: yue2_neuron``.
+# vllm-omni's own ``yue2`` pipeline is one AR stage that also runs the NAR flow matching and
+# the VAE with CUDA graphs. Here the AR stack is a vLLM-Neuron stage (the checkpoint's AR
+# branch is a plain Qwen3 decoder) and NAR + VAE are a diffusion stage fed with its tokens.
+# Stage 0 is also a final text stage so that the ABC score, which the client edits or
+# passes back in the semantic prompt, can be requested on its own.
+YUE2_NEURON_PIPELINE = PipelineConfig(
+    model_type="yue2_neuron",
+    model_arch="Qwen3ForCausalLM",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="ar",
+            execution_type=StageExecutionType.LLM_AR,
+            input_sources=(),
+            final_output=True,
+            final_output_type="text",
+            owns_tokenizer=True,
+            model_arch="Qwen3ForCausalLM",
+            engine_output_type="token_ids",
+            sampling_constraints={"detokenize": False},
+            # vLLM-Neuron's runner reads fields that only its own scheduler produces.
+            scheduler_cls="vllm_neuron.vllm.core.scheduler.NeuronScheduler",
+        ),
+        StagePipelineConfig(
+            stage_id=1,
+            model_stage="dit",
+            execution_type=StageExecutionType.DIFFUSION,
+            input_sources=(0,),
+            final_output=True,
+            final_output_type="audio",
+            model_arch="NeuronYue2AcousticPipeline",
+            custom_process_input_func="vllm_omni_neuron.diffusion.models.yue2.stage_input.ar2acoustic",
+        ),
+    ),
+)
