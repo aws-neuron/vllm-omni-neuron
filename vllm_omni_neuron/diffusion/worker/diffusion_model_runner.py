@@ -84,6 +84,10 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
                 "CPU compile mode (VLLM_NEURON_CPU_COMPILE=1) needs enforce_eager off."
             )
 
+        if load_format == "diffusers":
+            self._load_diffusers_adapter()
+            return
+
         load_config = LoadConfig()
         # The loader takes od_config in its constructor.
         loader = DiffusersPipelineLoader(load_config, self.od_config)
@@ -262,6 +266,38 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
                 f"AR-Diffusion runner, not {type(self).__name__}: set the stage's "
                 "engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
             )
+
+    def _load_diffusers_adapter(self) -> None:
+        """Load the whole-pipeline adapter without native Wan compilation hooks."""
+        from vllm_neuron import envs as vllm_neuron_envs
+        from vllm_omni.diffusion.config import set_current_diffusion_config
+
+        from vllm_omni_neuron.diffusion.models.diffusers_adapter import (
+            NeuronDiffusersAdapterPipeline,
+        )
+
+        if self.device.type != "cpu" and not vllm_neuron_envs.is_native_backend():
+            raise ValueError(
+                "The Diffusers PoC requires VLLM_NEURON_BACKEND=neuron_native; "
+                "the legacy XLA compilation route is not supported."
+            )
+        with set_current_diffusion_config(self.od_config):
+            self.pipeline = NeuronDiffusersAdapterPipeline(
+                od_config=self.od_config, device=torch.device("cpu")
+            )
+            self.pipeline.load_weights()
+            self.pipeline.to(self.device)
+        self.cache_backend = None
+        if self.device.type != "cpu":
+            from vllm import envs as vllm_envs
+            from vllm_neuron.envs import get_compile_backend_name
+
+            options = {}
+            if vllm_envs.VLLM_CACHE_ROOT:
+                options["compiler_workdir"] = vllm_envs.VLLM_CACHE_ROOT
+            self.pipeline.compile(backend=get_compile_backend_name(), options=options)
+            self.pipeline.warmup()
+        logger.info("Neuron Diffusers adapter loaded on %s (single device).", self.device)
 
     def _alias_cache_dit_enabler(self) -> None:
         """Reuse Wan's Cache-DiT enabler for the Neuron subclass."""
