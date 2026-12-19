@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-omni-neuron-contrib-gr00t"
+version = "0.1.0"
+description = "GR00T N1.7 robot policy on vLLM-Omni Neuron (contrib model)"
+requires-python = ">=3.11"
+# vllm-omni-neuron (the plugin this extends) comes from the Neuron environment; it is not
+# declared here, so installing this package never replaces the environment's Neuron stack.
+dependencies = []
+
+[project.entry-points."vllm_omni.general_plugins"]
+gr00t_neuron = "gr00t_neuron:register"
+
+[tool.setuptools]
+packages = ["gr00t_neuron"]
+package-dir = { gr00t_neuron = "src" }

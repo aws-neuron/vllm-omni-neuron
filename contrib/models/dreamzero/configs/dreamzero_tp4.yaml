@@ -1,0 +1,25 @@
+# DreamZero (DreamZeroPipeline) on one Trainium2 chip (4 logical NeuronCores): TP4.
+# The two classifier-free-guidance branches run one after the other on the same cores.
+pipeline: dreamzero
+async_chunk: false
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-3"
+    engine_args:
+      model_class_name: DreamZeroPipeline
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+      model_config:
+        default_robot_embodiment: roboarena
+        num_inference_steps: 16
+        max_sessions: 1
+        policy_server_config:
+          image_resolution: [180, 320]
+          n_external_cameras: 2
+          needs_wrist_camera: true
+          needs_stereo_camera: false
+          needs_session_id: true
+          action_space: joint_position
