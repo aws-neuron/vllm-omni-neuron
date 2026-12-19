@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-omni-neuron-contrib-omni-reason"
+version = "0.1.0"
+description = "Omni-Reason-1 video-to-video on vLLM-Omni Neuron (contrib model)"
+requires-python = ">=3.10"
+# vllm-omni-neuron (the plugin this extends) comes from the Neuron image, and the Omni-Reason
+# reference package (packer, scheduler, VAE, text connectors) from its repository; neither is
+# declared here, so installing this package never replaces the image's Neuron stack.
+dependencies = []
+
+[project.entry-points."vllm_omni.general_plugins"]
+omni_reason_neuron = "omni_reason_neuron:register"
+
+[tool.setuptools]
+packages = ["omni_reason_neuron"]
+package-dir = { omni_reason_neuron = "src" }
