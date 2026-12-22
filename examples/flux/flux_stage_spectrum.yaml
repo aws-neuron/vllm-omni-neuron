@@ -1,0 +1,33 @@
+# Spectrum for FLUX.1-dev — 64-core, TP8 x CP8.
+#
+# flux_stage.yaml plus `cache_backend`, `cache_config` and a default step count. Spectrum runs the
+# transformer blocks on a fixed subset of the denoise steps and forecasts their output on the
+# others. With the values below and 28 steps that is 11 steps: 0-4, 6, 8, 11, 15, 20 and 25.
+#
+# The values are SGLang's defaults, not a calibration for this model: the schedule depends on the step
+# count only. A request that gives no num_inference_steps runs the pipeline's 28. Not yet run on
+# Neuron.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 28
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: Flux1Pipeline
+      dtype: bfloat16
+      vae_use_tiling: true
+      cache_backend: spectrum
+      cache_config:
+        # After `spectrum_warmup_steps` steps the blocks run once every floor(window) steps; the window
+        # starts at `spectrum_window_size` and grows by `spectrum_flex_window` each time they run.
+        spectrum_window_size: 2.0
+        spectrum_flex_window: 0.75
+        spectrum_warmup_steps: 5
+      parallel_config:
+        tensor_parallel_size: 8
+        ring_degree: 8
+        cfg_parallel_size: 1
+        vae_patch_parallel_size: 64

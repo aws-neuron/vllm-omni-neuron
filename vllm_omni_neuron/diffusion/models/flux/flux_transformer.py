@@ -1020,3 +1020,15 @@ class NeuronFluxTransformer2DModel(nn.Module):
         if missing:
             raise RuntimeError(f"FLUX.1 checkpoint {path} is missing parameters: {missing[:8]}")
         self.load_state_dict(state_dict, strict=False, assign=True)
+
+
+# Register the Spectrum adapter on import. spectrum imports this module only inside a function, so
+# there is no import cycle.
+try:
+    from vllm_omni_neuron.diffusion.models.flux.spectrum import register as _register_spectrum
+
+    _register_spectrum()
+except Exception as exc:  # pragma: no cover - Spectrum is optional
+    import logging
+
+    logging.getLogger(__name__).warning("Spectrum adapter for FLUX.1 not registered: %s", exc)

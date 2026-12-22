@@ -29,6 +29,36 @@ graphs. Height and width must be multiples of 64 and at least 512. 1024 and 2048
 tested resolutions. The first request at a new resolution compiles that resolution's graphs;
 later runs read the compilation cache.
 
+## Diffusion caching (Spectrum)
+
+`flux_stage_spectrum.yaml` is `flux_stage.yaml` plus `cache_backend: spectrum`. Spectrum runs the
+transformer blocks on a fixed subset of the denoise steps and forecasts the output of the last
+single-stream block on the others, so the output differs from an uncached run. With the defaults
+and 28 steps the blocks run on 11 steps: 0-4, 6, 8, 11, 15, 20 and 25. The `spectrum_*` keys are
+described in [`examples/hunyuan/README.md`](../hunyuan/README.md#diffusion-caching-spectrum).
+
+```bash
+python examples/flux/run.py --stage-config examples/flux/flux_stage_spectrum.yaml --output fox.png
+```
+
+A step that runs the blocks launches as many graphs as a step without Spectrum, and its tail graph
+also returns the last single-stream block's output. A step that skips the blocks launches one graph:
+the forecast, the output projection and the Euler update. The first request compiles these two
+graphs too. A request with several images restarts the schedule for each image. Rank 0 prints one
+`SPECTRUM_SUMMARY` line per image with the steps that ran the blocks.
+
+Status: checked without a device, on a small DiT with random weights in CPU mode, where a step
+that runs the blocks gives the output of `forward` exactly. A whole request with Spectrum also
+passed CPU compile mode (`VLLM_NEURON_CPU_COMPILE=1`, see the features guide) in a small layout,
+TP4 x CP2 with the DiT cut to 2 double and 4 single blocks at 512x512: the blocks ran on the 11
+planned steps, nothing read a device value on the host, and the tail and skip graphs compiled to
+NEFFs on all 8 ranks. TP8 x CP8 and the full depth were not compiled. The algorithm was also checked on GPUs, on
+upstream vLLM-Omni's FLUX.1-dev with the reference adapter in `test/reference/spectrum_gpu`: with
+every step set to run the blocks the image equals an uncached run exactly, the blocks ran on the 11
+planned steps, and with the defaults the SSIM against the uncached image was 0.95 and 0.94 for two
+seeds at 1024x1024. Those numbers describe the algorithm on this model; they are not Neuron results.
+Not yet run on Neuron.
+
 ## Run
 
 On the instance (prefix with `docker exec <container>` when the plugin runs in a container):
