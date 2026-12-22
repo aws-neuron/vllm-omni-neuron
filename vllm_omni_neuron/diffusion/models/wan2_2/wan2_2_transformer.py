@@ -57,6 +57,7 @@ from vllm_omni_neuron.diffusion.attention.cp_attention import (
     nki_attend,
     o_proj,
 )
+from vllm_omni_neuron.diffusion.cache.spectrum.core import weighted_sum
 from vllm_omni_neuron.diffusion.device import can_run_kernel, resolve_can_run_kernel
 from vllm_omni_neuron.diffusion.distributed.parallel_state import register_replica_groups
 from vllm_omni_neuron.diffusion.distributed.sequence_parallel import (
@@ -1355,6 +1356,7 @@ class WanTransformer3DModel(nn.Module):
         cross_attention_kv_cache: tuple[torch.Tensor, ...] | None = None,
         _return_cross_attention_kv_cache: bool = False,
         pp_hidden_states: torch.Tensor | None = None,
+        _return_block_output: bool = False,
         **kwargs,
     ) -> torch.Tensor | Transformer2DModelOutput:
         """Run this pipeline-parallel stage's blocks.
@@ -1363,6 +1365,9 @@ class WanTransformer3DModel(nn.Module):
             pp_hidden_states: Block input received from the previous PP stage; ``hidden_states``
                 then supplies only the latent shape. A non-last stage returns its block output
                 in place of the noise prediction.
+            _return_block_output: Return a tuple with the last block's output, as this rank
+                holds it, after the noise prediction: what Spectrum stores (see
+                ``compile_spectrum``).
         """
         if getattr(self, "_lite_cache_dit_enabled", False):
             return self._forward_lite_cache_dit(
@@ -1453,6 +1458,7 @@ class WanTransformer3DModel(nn.Module):
                 rotary_emb,
                 cross_attention_kv_cache=cross_attention_kv_cache,
             )
+        block_output = hidden_states
 
         if not self.is_last_pp_stage:
             if _return_cross_attention_kv_cache:
@@ -1490,10 +1496,11 @@ class WanTransformer3DModel(nn.Module):
         hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
         output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
+        outputs = (output, block_output) if _return_block_output else (output,)
         if _return_cross_attention_kv_cache:
-            return (output, *cross_attention_kv_cache)
-        if not return_dict:
-            return (output,)
+            return (*outputs, *cross_attention_kv_cache)
+        if _return_block_output or not return_dict:
+            return outputs
         return Transformer2DModelOutput(sample=output)
 
     def configure_lite_cache_dit(self, cached_blocks, model_name: str) -> None:
@@ -1882,6 +1889,120 @@ class WanTransformer3DModel(nn.Module):
             return (output,)
         return Transformer2DModelOutput(sample=output)
 
+    # ------------------------------------------------------------------
+    # Spectrum (``cache_backend: spectrum``). Its hook replaces ``forward`` and decides on the
+    # host, step by step, whether the blocks run or their output is forecast. Each kind of step
+    # is one graph, so a forward is one launch, as it is without Spectrum. The adapter is in
+    # ``wan2_2/spectrum.py``.
+    # ------------------------------------------------------------------
+
+    def compile_spectrum(self, *args, options=None, **kwargs) -> None:
+        """Compile the Spectrum graphs as independent fullgraphs, in place of the full DiT graphs:
+
+        - ``wan_transformer_spectrum`` and ``wan_transformer_spectrum_cache_gen``: ``forward``
+          with the last block's output as one more output, for a step that runs the blocks.
+          As without Spectrum there are two: the steady-state graph consumes K/V, and the
+          first-step graph generates and returns them;
+        - ``wan_transformer_spectrum_skip``: the forecast of that output and the output head on
+          it, for a step that skips the blocks.
+        """
+        base_options = dict(options or {})
+        compile_kwargs = {
+            **kwargs,
+            "dynamic": False,
+            "fullgraph": True,
+        }
+        graphs = (
+            ("full", "wan_transformer_spectrum"),
+            ("full_cache_gen", "wan_transformer_spectrum_cache_gen"),
+            ("skip", "wan_transformer_spectrum_skip"),
+        )
+        for name, model_name in graphs:
+            setattr(
+                self,
+                f"_compiled_spectrum_{name}",
+                torch.compile(
+                    getattr(self, f"_spectrum_{name}"),
+                    *args,
+                    options={**base_options, "model_name": model_name},
+                    **compile_kwargs,
+                ),
+            )
+
+    def _spectrum_full(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: torch.Tensor | None,
+        cross_attention_kv_cache: tuple[torch.Tensor, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A step that runs the blocks, in the steady state: ``forward``'s noise prediction and
+        the last block's output on this rank's shard, which Spectrum stores and forecasts."""
+        # The class's forward, because the hook has replaced the instance's.
+        return WanTransformer3DModel.forward(
+            self,
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_image,
+            return_dict=False,
+            cross_attention_kv_cache=cross_attention_kv_cache,
+            _return_block_output=True,
+        )
+
+    def _spectrum_full_cache_gen(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """A first step, as ``forward_and_cache_cross_attention_kv`` runs it: ``_spectrum_full``'s
+        two outputs, then the K/V it generated."""
+        return WanTransformer3DModel.forward(
+            self,
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_image,
+            return_dict=False,
+            cross_attention_kv_cache=None,
+            _return_cross_attention_kv_cache=True,
+            _return_block_output=True,
+        )
+
+    def _spectrum_skip(
+        self,
+        weights: torch.Tensor,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: torch.Tensor | None,
+        generate_kv: bool,
+        *history: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """A step that skips the blocks: the forecast of the last block's output, the weighted
+        sum of the stored outputs ``history``, and ``forward``'s output head on it.
+
+        ``hidden_states`` gives the latent shape only. The condition embedder runs for ``temb``,
+        which the head reads; nothing else of the prologue runs. With ``generate_kv`` the K/V
+        are projected and returned after the noise prediction: a call that brought none expects
+        them back, whichever kind of step it is.
+        """
+        if timestep.shape[0] == 1 and hidden_states.shape[0] > 1:
+            timestep = timestep.repeat(hidden_states.shape[0])
+        temb, _, encoder_hidden_states, encoder_hidden_states_image = self.condition_embedder(
+            timestep, encoder_hidden_states, encoder_hidden_states_image
+        )
+        output = self._cache_dit_finalize(weighted_sum(weights, *history), temb, hidden_states)
+        if not generate_kv:
+            return (output,)
+        encoder_context = self._concat_encoder_context(
+            encoder_hidden_states, encoder_hidden_states_image
+        )
+        return (output, *self.project_cross_attention_kv(encoder_context))
+
     def load_weights(
         self,
         model_name_or_path: str,
@@ -2166,3 +2287,13 @@ class WanTransformer3DModel(nn.Module):
             raise RuntimeError(f"fp8_row_mx: quantized weight(s) failed to load: {unloaded[:8]}")
 
         self.load_state_dict(state_dict, strict=False, assign=True)
+
+
+# Register the Spectrum adapter on import. spectrum does not import this module at all: it reaches
+# the DiT through the instance it is handed.
+try:
+    from vllm_omni_neuron.diffusion.models.wan2_2.spectrum import register as _register_spectrum
+
+    _register_spectrum()
+except Exception as exc:  # pragma: no cover - Spectrum is optional
+    logger.warning("Spectrum adapter for Wan2.2 not registered: %s", exc)

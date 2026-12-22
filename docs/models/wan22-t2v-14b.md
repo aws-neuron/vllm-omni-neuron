@@ -49,11 +49,14 @@ Per-model feature availability for Wan2.2-T2V-A14B. See the [README](https://git
 | | Temporal Chunking (VAE) | ✅ |
 | | Continuous request batching | Limited |
 | **Compilation** | torch.compile | ✅ |
+| **Acceleration** | Spectrum step forecasting (fixed schedule, nothing to calibrate) | 🚧 |
 
 **Status legend:**
 
 - ✅ Supported: integrated and tested for Wan2.2-T2V-A14B
 - Limited: accepted, but concurrent requests run serially rather than as a batched forward pass
+- 🚧 Implemented, not yet run on Neuron: tested without a device, on a small DiT with random weights in
+  CPU mode (see [Known limitations](#known-limitations))
 
 ### Recommended configuration
 
@@ -132,6 +135,31 @@ python VBench/evaluate.py \
 ## Known limitations
 
 - **Batch size is limited to one.** The current Wan2.2 pipeline generates one video per request; concurrent requests run serially rather than as a batched forward pass.
+- **Spectrum is not validated on Neuron.** `cache_backend: spectrum`
+  ([`wan22_stage_tp4cp8cfg2_spectrum.yaml`](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/wan22/wan22_stage_tp4cp8cfg2_spectrum.yaml))
+  runs the transformer blocks on a fixed subset of the denoise steps and forecasts their output on the
+  others; the keys are those of the
+  [HunyuanVideo-1.5 example](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/hunyuan/README.md).
+  With it a forward is still one graph: a step that runs the blocks launches the whole DiT, with the
+  last block's output as one more output, and a step that skips them launches one graph with the
+  forecast and the output head. The weights of every forecast, for both experts, go to the device on
+  the first step of the request. Pipeline parallelism is refused, as with Cache-DiT.
+  Each expert keeps a schedule of its own, which starts with its own warm-up: with the defaults and 40
+  steps the blocks run on 19 steps for each CFG branch. What has been checked is the part that needs no
+  device: on a small DiT with random weights in CPU mode the whole-DiT graph gives the output of
+  `forward` exactly, and the blocks run on the planned steps. A whole request with Spectrum also passed
+  CPU compile mode (`VLLM_NEURON_CPU_COMPILE=1`, see the features guide) in a small layout, TP4 x CP2 x
+  CFG2 with each expert cut to 2 blocks, at 208 x 128 with 5 frames and 40 steps: each expert ran the
+  blocks on its planned steps (9 of 17 and 10 of 23), nothing read a device value on the host, and the
+  three Spectrum graphs compiled to NEFFs that both experts and all 16 ranks share. TP4 x CP8 and the
+  full depth were not compiled. The algorithm was also checked on GPUs, on
+  upstream vLLM-Omni's Wan2.2 T2V A14B with the reference adapter in `test/reference/spectrum_gpu`:
+  with every step set to run the blocks the video equals an uncached run exactly, both experts and
+  both CFG branches ran the planned steps. Against the uncached render, at 832x480, 33 frames and 40
+  steps, the mean per-frame SSIM for four seeds was 0.88 to 0.93 with SGLang's defaults and 0.90 to
+  0.93 with `spectrum_w: 0.5`, with more PSNR for every seed (0.1 to 2.7 dB), so the config sets 0.5.
+  Both are above the plugin's bar of 0.85 and lower than for HunyuanVideo-1.5 and FLUX.1-dev. Those
+  numbers describe the algorithm on this model; they are not Neuron results.
 - **FP8 accuracy validation is in progress.** The VBench numbers above are for BF16. FP8 (`fp8_row_mx`) is functionally supported, but its accuracy has not yet been validated against the BF16 reference.
 
 ## Tutorials

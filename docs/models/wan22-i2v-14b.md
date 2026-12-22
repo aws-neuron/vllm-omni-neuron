@@ -45,11 +45,14 @@ Per-model feature availability for Wan2.2-I2V-A14B. See the [README](https://git
 | | Temporal Chunking (VAE) | ✅ |
 | | Continuous request batching | Limited |
 | **Compilation** | torch.compile | ✅ |
+| **Acceleration** | Spectrum step forecasting (fixed schedule, nothing to calibrate) | 🚧 |
 
 **Status legend:**
 
 - ✅ Supported: integrated and tested for Wan2.2-I2V-A14B
 - Limited: accepted, but concurrent requests run serially rather than as a batched forward pass
+- 🚧 Implemented, not yet run on Neuron: tested without a device, on a small DiT with random weights in
+  CPU mode (see [Known limitations](#known-limitations))
 
 ### Recommended configurations
 
@@ -113,6 +116,11 @@ python VBench/evaluate_i2v.py \
 ## Known limitations
 
 - **Batch size is limited to one.** The current Wan2.2 pipeline generates one video per request; concurrent requests run serially rather than as a batched forward pass.
+- **Spectrum is not validated on Neuron.** `cache_backend: spectrum`
+  ([`wan22_i2v_stage_tp4cp8cfg2_spectrum.yaml`](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/wan22/wan22_i2v_stage_tp4cp8cfg2_spectrum.yaml))
+  works as for [Wan2.2 T2V](wan22-t2v-14b.md#known-limitations); with the defaults and 40 steps the
+  blocks run on 18 steps for each CFG branch. It has been checked without a device only; on GPUs
+  only the T2V checkpoint, which shares this DiT, was rendered (see the T2V card).
 
 ## Tutorials
 

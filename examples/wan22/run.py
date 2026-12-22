@@ -187,13 +187,17 @@ def main():
     except Exception as e:
         print(f"[init] could not patch handshake timeout ({e!r}); using default 600s")
 
+    # Without --cache-backend the stage config's own cache_backend / cache_config apply (the
+    # Spectrum configs set them there), so nothing is passed that could replace them.
+    cache_kwargs = {}
+    if args.cache_backend is not None:
+        cache_kwargs = {"cache_backend": args.cache_backend, "cache_config": cache_config}
     omni = Omni(
         model=args.model_path,
         deploy_config=stage_cfg,
         stage_init_timeout=_cold_timeout,
         init_timeout=_cold_timeout,
-        cache_backend=args.cache_backend,
-        cache_config=cache_config,
+        **cache_kwargs,
         enable_cache_dit_summary=args.cache_summary,
         model_config=model_config,
     )

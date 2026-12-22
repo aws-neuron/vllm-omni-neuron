@@ -52,6 +52,7 @@ from vllm_omni_neuron.diffusion.host_valued import HostValued
 from vllm_omni_neuron.diffusion.models.umt5_encoder.umt5_encoder import (
     NeuronTextEncoderWrapper,
 )
+from vllm_omni_neuron.diffusion.models.wan2_2.spectrum import announce_experts
 from vllm_omni_neuron.diffusion.models.wan2_2.wan2_2_transformer import WanTransformer3DModel
 from vllm_omni_neuron.diffusion.quantization.comfy_fp8_checkpoint import (
     FP8_CHECKPOINT_FILES,
@@ -1087,13 +1088,15 @@ class NeuronWanPipeline(NeuronPipelineParallelMixin, NeuronCFGParallelMixin, Wan
                 boundary_timestep,
                 attention_kwargs,
             )
+        host_timesteps = self._host_timesteps(timesteps)
+        announce_experts(self, host_timesteps, boundary_timestep)
         # Keep the scheduler's FP32 state through the upstream loop. Lite cannot
         # perform its eager latents.to(transformer_dtype); predict_noise casts only
         # the DiT input inside a compiled graph instead.
         return Wan22Pipeline.diffuse(
             self,
             latents=latents,
-            timesteps=HostValued.wrap(timesteps, self._host_timesteps(timesteps)),
+            timesteps=HostValued.wrap(timesteps, host_timesteps),
             prompt_embeds=prompt_embeds,
             negative_prompt_embeds=negative_prompt_embeds,
             guidance_low=guidance_low,
@@ -1642,6 +1645,15 @@ class NeuronWanPipeline(NeuronPipelineParallelMixin, NeuronCFGParallelMixin, Wan
             t.compile_lite_cache_dit(*args, options=options, **kwargs)
             # Cache-DiT already splits the full transformer into compiled phases. Its
             # first probe generates and returns K/V when this bound orchestrator is used.
+            self._compiled_cross_attention_kv_generators[id(t)] = (
+                t.forward_and_cache_cross_attention_kv
+            )
+        elif getattr(t, "_spectrum_enabled", False):
+            # Spectrum's hook replaces forward and picks, on the host, between a full-DiT graph
+            # that also returns the last block's output and a graph for the steps that skip the
+            # blocks; a graph of the module would trace the hook into it. The first call
+            # generates K/V in the full-DiT graph and returns them, as it does without Spectrum.
+            t.compile_spectrum(*args, options=options, **kwargs)
             self._compiled_cross_attention_kv_generators[id(t)] = (
                 t.forward_and_cache_cross_attention_kv
             )

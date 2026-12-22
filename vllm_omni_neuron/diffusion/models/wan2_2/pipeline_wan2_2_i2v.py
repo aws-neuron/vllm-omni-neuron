@@ -57,6 +57,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v import (
 from vllm_omni_neuron.diffusion.distributed.cfg_parallel import NeuronCFGParallelMixin
 from vllm_omni_neuron.diffusion.host_valued import HostValued
 from vllm_omni_neuron.diffusion.models.wan2_2.pipeline_wan2_2 import NeuronWanPipeline
+from vllm_omni_neuron.diffusion.models.wan2_2.spectrum import announce_experts
 from vllm_omni_neuron.lite_compat import is_lite_runtime
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,9 @@ class NeuronWanI2VPipeline(NeuronCFGParallelMixin, Wan22I2VPipeline):
 
     def diffuse(self, latents, timesteps, *args, **kwargs):
         """Run upstream's loop with timesteps whose host reads use the scheduler's host copy."""
-        timesteps = HostValued.wrap(timesteps, self._host_timesteps(timesteps))
+        host_timesteps = self._host_timesteps(timesteps)
+        announce_experts(self, host_timesteps, kwargs.get("boundary_timestep"))
+        timesteps = HostValued.wrap(timesteps, host_timesteps)
         return Wan22I2VPipeline.diffuse(self, latents, timesteps, *args, **kwargs)
 
     @staticmethod
