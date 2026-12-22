@@ -1720,6 +1720,31 @@ class HunyuanTransformerConfig:
     eps: float = 1e-6
 
 
+def require_lite_safe_hooks(module: nn.Module) -> None:
+    """Refuse, for the Lite runtime, a forward hook on ``module`` whose device math would run eagerly.
+
+    A cache hook decides in host-side Python between the DiT's compiled phases. Under Lite any eager
+    device math it does would run silently through the per-op CPU fallback, so a hook has to declare
+    a Lite-safe implementation with a class attribute ``lite_safe = True``. vLLM-Omni's TeaCache hook
+    is first swapped for the plugin's compiled version, which declares it.
+
+    Raises:
+        NotImplementedError: a registered hook does not declare ``lite_safe``.
+    """
+    hooks = getattr(getattr(module, "_hook_registry", None), "_hooks", None) or {}
+    if not hooks:
+        return
+    from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5.teacache import make_teacache_lite_safe
+
+    make_teacache_lite_safe(module)
+    unsafe = sorted(name for name, hook in hooks.items() if not getattr(hook, "lite_safe", False))
+    if unsafe:
+        raise NotImplementedError(
+            f"forward hooks {unsafe} have no Lite-safe implementation; a hook that has one declares "
+            "it with lite_safe = True"
+        )
+
+
 class PreparedInputs(NamedTuple):
     """Everything ``forward``'s prologue produces that the block loop and epilogue need."""
 
@@ -1996,24 +2021,14 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
         """Compile the DiT in place, per block and submodule.
 
         Raises:
-            NotImplementedError: under Lite, a forward hook other than TeaCache is registered.
+            NotImplementedError: under Lite, a forward hook without a Lite-safe implementation is
+                registered.
             RuntimeError: a name in ``COMPILE_SUBMODULES`` does not resolve.
         """
         global _END_GRAPH_AFTER_RING
         lite = is_lite_runtime()
-        # TeaCache's hook decides in host-side Python between the compiled phases. Under Lite its eager
-        # device math is swapped for compiled bookkeeping, and any other hook is refused: its eager device
-        # math would run silently through Lite's per-op CPU fallback.
-        hooks = getattr(getattr(self, "_hook_registry", None), "_hooks", None) or {}
-        if lite and hooks:
-            from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5.teacache import (
-                make_teacache_lite_safe,
-            )
-
-            if not make_teacache_lite_safe(self):
-                raise NotImplementedError(
-                    f"forward hooks {sorted(hooks)} have no Lite-safe implementation; only TeaCache does"
-                )
+        if lite:
+            require_lite_safe_hooks(self)
         # Under Lite, per-block graphs need a completion point per block (see await_on_host).
         self._await_per_block = lite
         if lite:
@@ -2730,3 +2745,14 @@ except Exception as exc:  # pragma: no cover - TeaCache is optional
     # A missing TeaCache backend (ImportError) or a failed vllm_omni platform lookup (RuntimeError) must
     # not break importing the DiT.
     logger.warning("TeaCache extractor for HunyuanVideo-1.5 not registered: %s", exc)
+
+# Register the Spectrum adapter on import, for the same reason and with the same care. spectrum does
+# not import this module at all: it reaches the DiT through the instance it is handed.
+try:
+    from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5.spectrum import (
+        register as _register_spectrum,
+    )
+
+    _register_spectrum()
+except Exception as exc:  # pragma: no cover - Spectrum is optional
+    logger.warning("Spectrum adapter for HunyuanVideo-1.5 not registered: %s", exc)

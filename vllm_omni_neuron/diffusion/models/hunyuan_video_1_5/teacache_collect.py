@@ -3,7 +3,8 @@
 
 ``NeuronHunyuanVideoPipeline`` installs it on the DiT when ``VLLM_OMNI_NEURON_HY_TEACACHE_COLLECT`` names
 an output directory. It records the per-step rel-L1 pairs TeaCache's coefficients are fitted to. Off the
-Lite runtime only: under Lite the DiT compile refuses every hook except TeaCache's.
+Lite runtime only: under Lite the DiT compile refuses a hook that does not declare itself Lite-safe, and
+this one does not.
 """
 
 from __future__ import annotations
