@@ -62,6 +62,49 @@ def uploads(monkeypatch):
     return fresh
 
 
+class LaunchQueue:
+    """The launches of a loop that the host has not waited for yet.
+
+    :meth:`compile` stands in for ``torch.compile``: the graph runs uncompiled, and every call of it
+    joins the queue. :meth:`wait` for a tensor takes out the launch that returned it and all before
+    it, which is what a wait on the device guarantees. ``deepest`` is the most the queue has held.
+    """
+
+    def __init__(self) -> None:
+        self.launched: list[str] = []
+        self.deepest = 0
+        self._queued: list[tuple] = []
+
+    def compile(self, fn, *args, options=None, **kwargs):
+        name = (options or {}).get("model_name", fn.__name__)
+
+        def launch(*args, **kwargs):
+            returned = fn(*args, **kwargs)
+            self.launched.append(name)
+            self._queued.append(returned if isinstance(returned, tuple) else (returned,))
+            self.deepest = max(self.deepest, len(self._queued))
+            return returned
+
+        return launch
+
+    def wait(self, tensor) -> None:
+        made = [any(output is tensor for output in outputs) for outputs in self._queued]
+        del self._queued[: made.index(True) + 1]
+
+
+@pytest.fixture
+def launch_queue(monkeypatch):
+    """Returns a function that installs a fresh :class:`LaunchQueue` as ``torch.compile``."""
+    import torch
+
+    def fresh() -> LaunchQueue:
+        queue = LaunchQueue()
+        monkeypatch.setattr(torch, "compile", queue.compile)
+        return queue
+
+    return fresh
+
+
 @pytest.fixture(scope="session")
 def spectrum_stage_config():
     """Read an example stage config with Spectrum, checking what every one of them carries.

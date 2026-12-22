@@ -118,6 +118,16 @@ def test_backend_rejects_a_misspelt_key():
         _backend({"spectrum_warmup": 3})
 
 
+def test_a_subclass_can_have_keys_of_its_own():
+    class Backend(hook.SpectrumBackend):
+        own_keys = ("spectrum_mine",)
+
+    config = {"spectrum_mine": 1, "spectrum_m": 3}
+    assert Backend(config).params == core.SpectrumParams(m=3)
+    with pytest.raises(ValueError, match="spectrum_mine"):
+        hook.SpectrumBackend(config)
+
+
 def test_backend_accepts_a_plain_mapping():
     class Backend(hook.SpectrumBackend):
         adapters = {}

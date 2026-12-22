@@ -142,7 +142,11 @@ python VBench/evaluate.py \
   [HunyuanVideo-1.5 example](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/hunyuan/README.md).
   With it a forward is still one graph: a step that runs the blocks launches the whole DiT, with the
   last block's output as one more output, and a step that skips them launches one graph with the
-  forecast and the output head. The weights of every forecast, for both experts, go to the device on
+  forecast and the output head. `spectrum_split_epilogue: true` in `cache_config` launches the blocks
+  and the output head of the first kind of step as two graphs, to time the two layouts against each
+  other on a device; the schedule and the skipped steps stay the same. With CFG-parallel such a step
+  has 8 graphs in flight, which is all that the Lite runtime queues.
+  The weights of every forecast, for both experts, go to the device on
   the first step of the request. Pipeline parallelism is refused, as with Cache-DiT.
   Each expert keeps a schedule of its own, which starts with its own warm-up: with the defaults and 40
   steps the blocks run on 19 steps for each CFG branch. What has been checked is the part that needs no
@@ -151,7 +155,8 @@ python VBench/evaluate.py \
   CPU compile mode (`VLLM_NEURON_CPU_COMPILE=1`, see the features guide) in a small layout, TP4 x CP2 x
   CFG2 with each expert cut to 2 blocks, at 208 x 128 with 5 frames and 40 steps: each expert ran the
   blocks on its planned steps (9 of 17 and 10 of 23), nothing read a device value on the host, and the
-  three Spectrum graphs compiled to NEFFs that both experts and all 16 ranks share. TP4 x CP8 and the
+  three Spectrum graphs compiled to NEFFs that both experts and all 16 ranks share. With
+  `spectrum_split_epilogue` the same request compiled to four. TP4 x CP8 and the
   full depth were not compiled. The algorithm was also checked on GPUs, on
   upstream vLLM-Omni's Wan2.2 T2V A14B with the reference adapter in `test/reference/spectrum_gpu`:
   with every step set to run the blocks the video equals an uncached run exactly, both experts and

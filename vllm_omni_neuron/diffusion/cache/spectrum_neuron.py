@@ -9,7 +9,9 @@ with which weights the other steps are forecast. What Neuron adds:
   operation;
 - the hook declares that with ``lite_safe = True``, which a DiT's ``apply_compiler`` checks under
   Lite;
-- the debug switch is the plugin's ``VLLM_OMNI_NEURON_SPECTRUM_DEBUG``.
+- the debug switch is the plugin's ``VLLM_OMNI_NEURON_SPECTRUM_DEBUG``;
+- the cache config takes one more key, ``spectrum_split_epilogue``: a second layout of the steps
+  that run the blocks, to measure against the default one (:class:`NeuronSpectrumBackend`).
 
 A model module registers its adapter on import with :func:`register_adapter`, the way it registers
 its TeaCache extractor. What every adapter's compiled forecast needs is here too:
@@ -37,10 +39,18 @@ from vllm_omni_neuron.diffusion.cache.spectrum.hook import (
     SpectrumAdapter,
     SpectrumBackend,
     SpectrumHook,
+    config_mapping,
 )
 
 #: Transformer class name -> adapter. Filled by the model modules when they are imported.
 NEURON_SPECTRUM_ADAPTERS: dict[str, SpectrumAdapter] = {}
+
+#: Key of the cache config, the same for every model: launch a step that runs the blocks as two
+#: graphs, the blocks and the output head. See :class:`NeuronSpectrumBackend`.
+SPLIT_EPILOGUE_KEY = "spectrum_split_epilogue"
+
+#: Class names of the transformers that can. Filled by :func:`register_adapter`.
+SPLIT_EPILOGUE_TRANSFORMERS: set[str] = set()
 
 #: Inputs of a compiled forecast, and so the most features a branch keeps. A graph has a fixed
 #: number of inputs, and one graph per history length would be ten graphs in a default run. The
@@ -192,7 +202,11 @@ def launch_forecast(graph, features: list[torch.Tensor], weights: torch.Tensor) 
 
 
 def register_adapter(
-    transformer_cls_name: str, adapter: SpectrumAdapter, *, forecast_per_call: bool = False
+    transformer_cls_name: str,
+    adapter: SpectrumAdapter,
+    *,
+    forecast_per_call: bool = False,
+    split_epilogue: bool = False,
 ) -> None:
     """Make Spectrum available for the transformer class ``transformer_cls_name``.
 
@@ -201,6 +215,8 @@ def register_adapter(
             (``SpectrumContext.forecast``), because it takes arguments of the call. The adapter
             then has none of its own, and a context without one is an error (see
             :class:`NeuronSpectrumHook`).
+        split_epilogue: the DiT is one graph, and it and the adapter can also run a step as two
+            when the backend marks the DiT for it (see :class:`NeuronSpectrumBackend`).
 
     Raises:
         ValueError: the adapter has no compiled forecast and does not forecast per call, or it has
@@ -217,6 +233,8 @@ def register_adapter(
             "(error_fn) for debug mode."
         )
     NEURON_SPECTRUM_ADAPTERS[transformer_cls_name] = adapter
+    if split_epilogue:
+        SPLIT_EPILOGUE_TRANSFORMERS.add(transformer_cls_name)
 
 
 def _no_forecast(features: list[torch.Tensor], weights: np.ndarray) -> torch.Tensor:
@@ -239,6 +257,9 @@ class NeuronSpectrumHook(SpectrumHook):
     """
 
     lite_safe = True
+    #: Whether the steps that run the blocks launch two graphs: the backend's mark on the DiT, noted
+    #: on every call for the summary line.
+    split_epilogue = False
 
     def __init__(self, params: Any, adapter: SpectrumAdapter, debug: bool = False):
         super().__init__(params, adapter, debug)
@@ -246,6 +267,10 @@ class NeuronSpectrumHook(SpectrumHook):
             # Registered with forecast_per_call. The generic hook would fall back to its eager
             # forecast for a context that brings none, which is not safe under Lite.
             self.forecast = _no_forecast
+
+    def new_forward(self, module: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
+        self.split_epilogue = getattr(module, "_spectrum_split_epilogue", False)
+        return super().new_forward(module, *args, **kwargs)
 
     def _finish(self, branch: str, stepper: Any) -> None:
         """Also print the branch's summary, so that a run shows which steps ran the blocks.
@@ -260,8 +285,10 @@ class NeuronSpectrumHook(SpectrumHook):
         s = self.summaries[branch]
         errors = {step: round(error, 4) for step, error in s["shadow_errors"].items()}
         model = f" model={self.label}" if self.label else ""
+        layout = " split_epilogue=True" if self.split_epilogue else ""
         print(
-            f"SPECTRUM_SUMMARY rank={rank} branch={branch}{model} steps={s['steps']} real={s['real']} "
+            f"SPECTRUM_SUMMARY rank={rank} branch={branch}{model}{layout} "
+            f"steps={s['steps']} real={s['real']} "
             f"forecast={s['forecast']} real_steps={s['real_steps']} "
             f"history_cap={s['max_history']} capped_forecasts={s['capped_forecasts']} "
             f"shadow_errors={errors}",
@@ -270,13 +297,42 @@ class NeuronSpectrumHook(SpectrumHook):
 
 
 class NeuronSpectrumBackend(SpectrumBackend):
-    """``cache_backend: spectrum`` on Neuron."""
+    """``cache_backend: spectrum`` on Neuron.
+
+    It reads one key itself, ``spectrum_split_epilogue`` (default false). Where a DiT compiles as
+    one graph, a step that runs the blocks launches that graph, with the last block's output as one
+    more output. With the key true such a step launches two graphs instead, the blocks and then the
+    output head on what they return. Every such step then pays one more launch, and the head no
+    longer overlaps the last block. The key is there to measure that cost: two configs that differ
+    in this line alone. The steps that skip the blocks run the same graph either way. A model whose
+    DiT is not one graph has nothing to split, and the key is refused for it.
+    """
 
     hook_cls = NeuronSpectrumHook
     adapters = NEURON_SPECTRUM_ADAPTERS
     debug_env = "VLLM_OMNI_NEURON_SPECTRUM_DEBUG"
+    own_keys = (SPLIT_EPILOGUE_KEY,)
 
     def __init__(self, config: Any):
         super().__init__(config)
         # The plugin's environment module, so the variable is parsed like its other switches.
         self.debug = bool(envs.VLLM_OMNI_NEURON_SPECTRUM_DEBUG)
+        self.split_epilogue = config_mapping(config).get(SPLIT_EPILOGUE_KEY, False)
+        if not isinstance(self.split_epilogue, bool):
+            raise ValueError(
+                f"{SPLIT_EPILOGUE_KEY} must be true or false, got {self.split_epilogue!r}."
+            )
+
+    def enable(self, pipeline: Any) -> None:
+        transformers = [transformer for _, transformer in self.transformers(pipeline)]
+        if self.split_epilogue:
+            for name in (type(transformer).__name__ for transformer in transformers):
+                if name in self.adapters and name not in SPLIT_EPILOGUE_TRANSFORMERS:
+                    raise NotImplementedError(
+                        f"{SPLIT_EPILOGUE_KEY} splits the graph of a whole DiT, and {name} is not "
+                        f"compiled as one. Supported: {sorted(SPLIT_EPILOGUE_TRANSFORMERS)}."
+                    )
+        super().enable(pipeline)
+        for transformer in transformers:
+            # Read when the DiT compiles, which is after this, and on every call.
+            transformer._spectrum_split_epilogue = self.split_epilogue

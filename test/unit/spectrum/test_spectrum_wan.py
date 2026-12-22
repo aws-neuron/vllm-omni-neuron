@@ -86,9 +86,12 @@ def _hook(dit):
     return dit._hook_registry.get_hook("spectrum")
 
 
+GRAPHS = ("full", "full_cache_gen", "blocks", "blocks_cache_gen", "epilogue", "skip")
+
+
 def _count(dit) -> SimpleNamespace:
-    """Record the launches of the three Spectrum graphs, which then run uncompiled."""
-    launches = SimpleNamespace(full=[], full_cache_gen=[], skip=[])
+    """Record the launches of the Spectrum graphs, which then run uncompiled."""
+    launches = SimpleNamespace(**{name: [] for name in GRAPHS})
 
     def counting(name: str):
         graph = getattr(dit, f"_spectrum_{name}")
@@ -99,7 +102,7 @@ def _count(dit) -> SimpleNamespace:
 
         return launch
 
-    for name in ("full", "full_cache_gen", "skip"):
+    for name in GRAPHS:
         setattr(dit, f"_compiled_spectrum_{name}", counting(name))
     return launches
 
@@ -166,6 +169,26 @@ def test_the_steady_graph_consumes_the_cross_attention_kv_like_the_forward(input
     assert torch.equal(output, expected)
     head = dit._cache_dit_finalize(feature, _temb(dit, 3, inputs.positive), inputs.latents)
     assert torch.equal(head, expected)
+
+
+@torch.no_grad()
+@BATCHES
+def test_the_two_graphs_of_a_split_step_are_the_whole_dit_graph(inputs, batch, timesteps):
+    dit = _tiny_wan()
+    latents, context = (t.expand(batch, *t.shape[1:]) for t in (inputs.latents, inputs.positive))
+    call = (latents, torch.tensor(timesteps), context, None)
+    output, feature, *kv = dit._spectrum_full_cache_gen(*call)
+    blocks, *made_kv = dit._spectrum_blocks_cache_gen(*call)
+    assert torch.equal(blocks, feature)
+    assert all(torch.equal(a, b) for a, b in zip(made_kv, kv, strict=True))
+    (epilogue,) = dit._spectrum_epilogue(blocks, *call)
+    assert torch.equal(epilogue, output)
+    # The steady state: the K/V come with the call, here with other values than its text gives.
+    given = tuple(2 * t for t in kv)
+    output, feature = dit._spectrum_full(*call, given)
+    (blocks,) = dit._spectrum_blocks(*call, given)
+    assert torch.equal(blocks, feature)
+    assert torch.equal(dit._spectrum_epilogue(blocks, *call)[0], output)
 
 
 @torch.no_grad()
@@ -313,6 +336,37 @@ def test_the_first_call_returns_the_cross_attention_kv_through_the_hook(inputs):
     assert as_object.sample.shape == inputs.latents.shape
     # The first-step graph once, then the steady-state graph, as without Spectrum.
     assert len(launches.full_cache_gen) == 1 and len(launches.full) == 2 and launches.skip == []
+
+
+@torch.no_grad()
+def test_with_the_output_head_split_off_every_step_gives_the_same_output(inputs, capsys):
+    dit = _tiny_wan()
+    split = _twin(dit)
+    _enabled(8, {"spectrum_warmup_steps": 3}, transformer=dit)
+    _enabled(8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": True}, transformer=split)
+    launches = _count(split)
+    first = (inputs.latents, _timestep(0), inputs.positive)
+    whole, ours = (model.forward_and_cache_cross_attention_kv(*first) for model in (dit, split))
+    assert len(ours) == 1 + dit.cross_attention_kv_cache_size
+    assert all(torch.equal(a, b) for a, b in zip(ours, whole, strict=True))
+    kv = tuple(whole[1:])
+    for step in range(1, 8):
+        call = (inputs.latents, _timestep(step), inputs.positive)
+        whole, ours = (model(*call, cross_attention_kv_cache=kv).sample for model in (dit, split))
+        assert torch.equal(ours, whole)
+    # Two launches for each of the five steps that run the blocks, one for each of the others.
+    counts = {name: len(getattr(launches, name)) for name in GRAPHS}
+    assert counts == {
+        "full": 0,
+        "full_cache_gen": 0,
+        "blocks": 4,
+        "blocks_cache_gen": 1,
+        "epilogue": 5,
+        "skip": 3,
+    }
+    whole, ours = capsys.readouterr().out.splitlines()
+    assert whole.startswith("SPECTRUM_SUMMARY rank=0 branch=positive steps=8 real=5 ")
+    assert ours == whole.replace("branch=positive", "branch=positive split_epilogue=True")
 
 
 @torch.no_grad()
@@ -516,11 +570,13 @@ def traced(monkeypatch):
 
 
 @torch.no_grad()
-def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(inputs, traced):
+@pytest.mark.parametrize("split", [False, True])
+def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(split, inputs, traced):
     """In CPU mode the backend runs the traced graph on the CPU: this covers the trace, not neuronx-cc."""
     dit = _tiny_wan()
     plain = _twin(dit)
-    backend, _ = _enabled(8, {"spectrum_warmup_steps": 3}, transformer=dit)
+    config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
+    backend, _ = _enabled(8, config, transformer=dit)
     dit.compile_spectrum(backend=get_compile_backend_name())
     first = dit.forward_and_cache_cross_attention_kv(inputs.latents, _timestep(0), inputs.positive)
     kv = tuple(first[1:])
@@ -547,8 +603,9 @@ def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(inputs, traced
         core.eager_forecast(features, weights), _temb(plain, 3, inputs.positive), inputs.latents
     )
     torch.testing.assert_close(outputs[3], expected, rtol=1e-5, atol=1e-6)
-    # The first-step graph, the steady-state graph, and one skip graph for histories of 3, 4 and 5.
-    assert traced["stats"]["unique_graphs"] == 3
+    # The first-step graph, the steady-state graph, when they are split the output head of both, and
+    # one skip graph for histories of 3, 4 and 5.
+    assert traced["stats"]["unique_graphs"] == (4 if split else 3)
 
 
 def test_the_forecast_and_the_error_are_small_graphs_of_their_own(traced):
@@ -563,7 +620,29 @@ def test_the_forecast_and_the_error_are_small_graphs_of_their_own(traced):
     ws._error_graph.cache_clear()
 
 
-def test_compile_spectrum_names_the_graphs(monkeypatch):
+@pytest.mark.parametrize(
+    ("split", "graphs"),
+    [
+        (
+            False,
+            {
+                "wan_transformer_spectrum": "_spectrum_full",
+                "wan_transformer_spectrum_cache_gen": "_spectrum_full_cache_gen",
+                "wan_transformer_spectrum_skip": "_spectrum_skip",
+            },
+        ),
+        (
+            True,
+            {
+                "wan_transformer_spectrum_blocks": "_spectrum_blocks",
+                "wan_transformer_spectrum_blocks_cache_gen": "_spectrum_blocks_cache_gen",
+                "wan_transformer_spectrum_epilogue": "_spectrum_epilogue",
+                "wan_transformer_spectrum_skip": "_spectrum_skip",
+            },
+        ),
+    ],
+)
+def test_compile_spectrum_names_the_graphs(split, graphs, monkeypatch):
     compiled = {}
 
     def fake_compile(fn, *args, **kwargs):
@@ -572,12 +651,9 @@ def test_compile_spectrum_names_the_graphs(monkeypatch):
 
     monkeypatch.setattr(wan.torch, "compile", fake_compile)
     dit = _tiny_wan()
+    _enabled(8, {"spectrum_split_epilogue": split}, transformer=dit)
     dit.compile_spectrum(backend="some-backend", options={"compiler_args": ["-O1"]})
-    assert {name: fn for name, (fn, _) in compiled.items()} == {
-        "wan_transformer_spectrum": "_spectrum_full",
-        "wan_transformer_spectrum_cache_gen": "_spectrum_full_cache_gen",
-        "wan_transformer_spectrum_skip": "_spectrum_skip",
-    }
+    assert {name: fn for name, (fn, _) in compiled.items()} == graphs
     for _, kwargs in compiled.values():
         assert kwargs["backend"] == "some-backend"
         assert kwargs["fullgraph"] is True and kwargs["dynamic"] is False
@@ -614,6 +690,74 @@ def test_the_pipeline_compiles_the_spectrum_graphs_only_when_spectrum_is_install
         assert generator is dit.forward_and_cache_cross_attention_kv  # not compiled: it is the hook
     else:
         assert [c if isinstance(c, str) else c[0] for c in calls] == ["full", "generator"]
+
+
+# ----------------------------------------------------------------------------- the pipeline's loop
+
+
+@torch.no_grad()
+def test_the_launches_between_two_waits_fit_the_lite_runtimes_queue(
+    launch_queue, uploads, monkeypatch
+):
+    """T2V's own loop, under Lite and CFG-parallel: the layout of the example configs, and the one
+    with the most launches between two waits. On the meta device, which is enough to count them."""
+    from vllm_omni_neuron.diffusion.distributed import cfg_parallel
+    from vllm_omni_neuron.diffusion.distributed.autoencoders.autoencoder_kl_minimax_h3_audio import (
+        _MAX_INFLIGHT_GRAPHS as LITE_QUEUE,
+    )
+    from vllm_omni_neuron.diffusion.models.wan2_2 import pipeline_wan2_2
+
+    monkeypatch.setattr(pipeline_wan2_2, "is_lite_runtime", lambda: True)
+    monkeypatch.setattr(cfg_parallel, "get_classifier_free_guidance_world_size", lambda: 2)
+    group = SimpleNamespace(all_gather=lambda pred, separate_tensors: [pred, pred])
+    monkeypatch.setattr(cfg_parallel, "get_cfg_group", lambda: group)
+
+    def run(split: bool):
+        queue = launch_queue()
+        monkeypatch.setattr(cfg_parallel.NeuronCFGParallelMixin, "_compiled_gather_combine", None)
+
+        class Pipeline(pipeline_wan2_2.NeuronWanPipeline):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.od_config = SimpleNamespace(
+                    parallel_config=SimpleNamespace(pipeline_parallel_size=1)
+                )
+                self.expand_timesteps = self.is_dmd = False
+                self.transformer = _tiny_wan().to("meta", torch.bfloat16)
+                self.transformer_2 = None
+                self.scheduler = pipeline_wan2_2.NeuronFlowUniPCMultistepScheduler(
+                    shift=5.0, prediction_type="flow_prediction", solver_order=2
+                )
+                self._cross_attention_kv_cache_expert_id = None
+                self._cross_attention_kv_cache = {}
+                self._compiled_cross_attention_kv_generators = {}
+
+            def scheduler_step_maybe_with_cfg(self, *args, **kwargs):
+                latents = super().scheduler_step_maybe_with_cfg(*args, **kwargs)
+                queue.wait(latents)  # the method ends in a copy of them, which waits
+                return latents
+
+        pipeline = Pipeline()
+        config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
+        backend = get_neuron_cache_backend("spectrum", config)
+        backend.enable(pipeline)
+        backend.refresh(pipeline, 8)
+        pipeline.compile_transformer(pipeline.transformer)
+        pipeline.scheduler.compile()
+        pipeline.scheduler.set_timesteps(8, device="meta")
+        context = [torch.empty(1, TEXT_ROWS, 16, dtype=torch.bfloat16, device="meta")] * 2
+        latents = torch.empty(1, 4, 2, 4, 4, device="meta")
+        pipeline.diffuse(
+            latents, pipeline.scheduler.timesteps, *context, 4.0, 4.0, None, torch.bfloat16, None
+        )
+        return queue
+
+    whole, split = run(split=False), run(split=True)
+    assert whole.launched.count("wan_transformer_spectrum_skip") == 3
+    assert split.launched.count("wan_transformer_spectrum_epilogue") == 5
+    assert len(split.launched) == len(whole.launched) + 5
+    # 7 become 8, all the queue takes: a split step has no room for one more without another wait.
+    assert whole.deepest + 1 == split.deepest <= LITE_QUEUE
 
 
 # ----------------------------------------------------------------------------- example configs

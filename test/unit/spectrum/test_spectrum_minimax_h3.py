@@ -41,6 +41,9 @@ from vllm_omni.diffusion.forward_context import (  # noqa: E402
 
 from vllm_omni_neuron.diffusion.cache import get_neuron_cache_backend, spectrum_neuron  # noqa: E402
 from vllm_omni_neuron.diffusion.cache.spectrum import core  # noqa: E402
+from vllm_omni_neuron.diffusion.distributed.autoencoders.autoencoder_kl_minimax_h3_audio import (  # noqa: E402
+    _MAX_INFLIGHT_GRAPHS as LITE_QUEUE,
+)
 from vllm_omni_neuron.diffusion.models.minimax_h3 import minimax_h3_transformer as h3  # noqa: E402
 from vllm_omni_neuron.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3_pipeline  # noqa: E402
 from vllm_omni_neuron.diffusion.models.minimax_h3 import spectrum as hs  # noqa: E402
@@ -248,10 +251,10 @@ def test_the_adapter_takes_the_arguments_of_the_dits_forward():
         name for name in inspect.signature(h3.MiniMaxH3Transformer3DModel.forward).parameters
     ]
     build_context = list(inspect.signature(hs.build_context).parameters)
-    assert forward[0] == "self" and forward[-1] == "_return_block_output"
-    assert build_context == ["module", *forward[1:-1]]
+    assert forward[0] == "self" and forward[-2:] == ["_return_block_output", "_blocks_only"]
+    assert build_context == ["module", *forward[1:-2]]
     full = list(inspect.signature(h3.MiniMaxH3Transformer3DModel._spectrum_full).parameters)
-    assert full == ["self", *FULL_ARGS] == forward[:-2]
+    assert full == ["self", *FULL_ARGS] == forward[:-3]
 
 
 @torch.no_grad()
@@ -270,6 +273,23 @@ def test_the_whole_model_graph_is_the_forward_with_the_last_blocks_output_added(
     as_dict = dit(**inputs)
     assert torch.equal(as_dict["sample"], expected_video)
     assert torch.equal(as_dict["audio_sample"], expected_audio)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("keyframes", [(), ("first",)])
+def test_the_two_graphs_of_a_split_step_are_the_whole_model_graph(keyframes):
+    dit = _tiny_h3()
+    r = _request(keyframes)
+    video, audio, feature = _full(dit, r, 2)
+    inputs = _inputs(dit, r, 2)
+    blocks = dit._spectrum_blocks(*(inputs[name] for name in FULL_ARGS))
+    assert torch.equal(blocks, feature)
+    epilogue = dit._spectrum_epilogue(
+        blocks,
+        inputs["timestep"],
+        *(r.constant[name] for name in ("timestep_indices", "video_indices", "audio_indices")),
+    )
+    assert torch.equal(epilogue[0], video) and torch.equal(epilogue[1], audio)
 
 
 @torch.no_grad()
@@ -332,14 +352,18 @@ def test_a_ranks_rows_under_cp_and_sp(monkeypatch):
 
 def test_the_spectrum_graphs_are_made_of_the_forwards_own_parts():
     """The CP and SP branches cannot run here. So this pins that the graphs do not repeat them:
-    the rows come from the helper ``_prologue`` uses, and the skip graph ends in ``_epilogue``."""
+    the rows come from the helper ``_prologue`` uses, and the skip graph and the second graph of a
+    split step end in ``_epilogue``."""
     cls = h3.MiniMaxH3Transformer3DModel
     assert "self._rank_rows(" in inspect.getsource(cls._prologue)
     assert "self._rank_rows(" in inspect.getsource(cls._spectrum_rows)
     assert "self._static_geometry(" in inspect.getsource(cls._spectrum_rows)
-    skip = inspect.getsource(cls._spectrum_skip)
-    assert "self._epilogue(" in skip and "self._time_embedding(" in skip
-    assert "MiniMaxH3Transformer3DModel.forward(" in inspect.getsource(cls._spectrum_full)
+    for graph in (cls._spectrum_skip, cls._spectrum_epilogue):
+        source = inspect.getsource(graph)
+        assert "self._epilogue(" in source and "self._time_embedding(" in source
+        assert "self._spectrum_rows(" in source
+    for graph in (cls._spectrum_full, cls._spectrum_blocks):
+        assert "MiniMaxH3Transformer3DModel.forward(" in inspect.getsource(graph)
 
 
 # ----------------------------------------------------------------------------- the forecast
@@ -471,6 +495,26 @@ def test_a_hooked_dit_runs_the_blocks_on_the_planned_steps(keyframes):
         expected = plain(**_inputs(plain, r, step), return_dict=False)
         assert all(torch.equal(a, b) for a, b in zip(outputs[step], expected, strict=True))
     assert _hook(dit).summaries["positive"]["real_steps"] == real
+
+
+@torch.no_grad()
+def test_with_the_epilogue_split_off_every_step_gives_the_same_output(capsys):
+    dit = _tiny_h3()
+    split = _twin(dit)
+    r = _request()
+    _enabled(dit, 8)
+    _enabled(split, 8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": True})
+    launches = {name: _count(split, name) for name in ("full", "blocks", "epilogue", "skip")}
+    for step in range(8):
+        inputs = _inputs(dit, r, step)
+        whole, ours = dit(**inputs, return_dict=False), split(**inputs, return_dict=False)
+        assert all(torch.equal(a, b) for a, b in zip(ours, whole, strict=True))
+    # Two launches for each of the five steps that run the blocks, one for each of the others.
+    counts = {name: len(calls) for name, calls in launches.items()}
+    assert counts == {"full": 0, "blocks": 5, "epilogue": 5, "skip": 3}
+    whole, ours = capsys.readouterr().out.splitlines()
+    assert whole.startswith("SPECTRUM_SUMMARY rank=0 branch=positive steps=8 real=5 ")
+    assert ours == whole.replace("branch=positive", "branch=positive split_epilogue=True")
 
 
 @torch.no_grad()
@@ -641,18 +685,54 @@ def test_the_loop_publishes_its_steps_and_clears_them_afterwards():
 @torch.no_grad()
 @pytest.mark.parametrize("keyframes", [(), ("first",)])
 @pytest.mark.parametrize("adaln_cache", [False, True])
-def test_with_warmup_covering_the_run_the_loop_gives_the_plain_result(keyframes, adaln_cache):
-    """The check to run first on a device: every step runs the whole-model graph of Spectrum."""
+@pytest.mark.parametrize("split", [False, True])
+def test_with_warmup_covering_the_run_the_loop_gives_the_plain_result(
+    keyframes, adaln_cache, split
+):
+    """The check to run first on a device: every step runs the whole-model graph of Spectrum, or
+    its two halves."""
     dit = _tiny_h3(adaln_cache=adaln_cache)
     r = _request(keyframes)
     expected = _denoise(_pipeline(_twin(dit, adaln_cache=adaln_cache)), r, 10)
     pipeline = _pipeline(dit)
-    backend = get_neuron_cache_backend("spectrum", {"spectrum_warmup_steps": 50})
+    config = {"spectrum_warmup_steps": 50, "spectrum_split_epilogue": split}
+    backend = get_neuron_cache_backend("spectrum", config)
     backend.enable(pipeline)
     backend.refresh(pipeline, 10)
     video, audio, _ = _denoise(pipeline, r, 10)
     assert torch.equal(video, expected[0]) and torch.equal(audio, expected[1])
     assert _hook(dit).summaries["positive"]["real"] == 9
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("adaln_cache", [True, False])
+def test_the_launches_in_flight_fit_the_lite_runtimes_queue(adaln_cache, launch_queue, monkeypatch):
+    """The loop keeps two steps in flight, and the adapter adds no wait of its own."""
+
+    def run(split: bool):
+        queue = launch_queue()
+        monkeypatch.setattr(h3_pipeline, "await_device_tensor", queue.wait)
+        dit = _tiny_h3(adaln_cache=adaln_cache)
+        pipeline = _pipeline(dit)
+        config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
+        backend = get_neuron_cache_backend("spectrum", config)
+        backend.enable(pipeline)
+        backend.refresh(pipeline, 10)
+        pipeline.compile_transformer()
+        pipeline.compile_denoise_update()
+        _denoise(pipeline, _request(), 10)
+        prefix = "minimax_h3_transformer_spectrum"
+        return queue.deepest, [name for name in queue.launched if name.startswith(prefix)]
+
+    whole, whole_launches = run(split=False)
+    split, split_launches = run(split=True)
+    assert whole_launches.count("minimax_h3_transformer_spectrum") == 5
+    assert split_launches.count("minimax_h3_transformer_spectrum_blocks") == 5
+    assert split_launches.count("minimax_h3_transformer_spectrum_epilogue") == 5
+    assert len(split_launches) == len(whole_launches) + 5 == 14
+    # One launch more in each of the two steps: 4 become 6 with adaln_cache, and 6 become 8, all
+    # the queue takes, without it.
+    assert whole + 2 == split <= LITE_QUEUE
 
 
 @torch.no_grad()
@@ -691,12 +771,13 @@ def traced():
 
 
 @torch.no_grad()
-def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(traced):
+@pytest.mark.parametrize("split", [False, True])
+def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(split, traced):
     """In CPU mode the backend runs the traced graph on the CPU: this covers the trace, not neuronx-cc."""
     dit = _tiny_h3()
     plain = _twin(dit)
     r = _request()
-    backend = _enabled(dit, 8)
+    backend = _enabled(dit, 8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split})
     dit.compile(backend=get_compile_backend_name(), fullgraph=True, dynamic=False)
     assert dit._compiled_call_impl is None  # the module's call stays the hook's
     outputs = [dit(**_inputs(dit, r, step), return_dict=False) for step in range(8)]
@@ -709,8 +790,9 @@ def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(traced):
     expected = _epilogue(plain, r, 3, _sglang_blend(features, weights, r.token_tags))
     for ours, theirs in zip(outputs[3], expected, strict=True):
         torch.testing.assert_close(ours, theirs, rtol=1e-5, atol=1e-6)
-    # The modulations, the whole model, and one skip graph for histories of 3, 4 and 5.
-    assert traced["stats"]["unique_graphs"] == 3
+    # The modulations, the whole model or its two halves, and one skip graph for histories of 3, 4
+    # and 5.
+    assert traced["stats"]["unique_graphs"] == (4 if split else 3)
 
 
 def test_the_error_is_a_small_graph_of_its_own(traced):
@@ -761,6 +843,19 @@ def test_with_spectrum_compile_names_its_graphs_and_leaves_the_module_uncompiled
         assert kwargs["options"]["compiler_args"] == ["-O2"]
     assert dit._compiled_call_impl is None
     assert options == {"model_name": "minimax_h3_transformer", "compiler_args": ["-O2"]}
+
+
+def test_with_the_epilogue_split_off_two_graphs_replace_the_whole_model(compiled):
+    dit = _tiny_h3()
+    _enabled(dit, 8, {"spectrum_split_epilogue": True})
+    dit.compile(backend="some-backend", options={"model_name": "minimax_h3_transformer"})
+    assert {name: fn for name, (fn, _) in compiled.items()} == {
+        "minimax_h3_transformer_spectrum_blocks": "_spectrum_blocks",
+        "minimax_h3_transformer_spectrum_epilogue": "_spectrum_epilogue",
+        "minimax_h3_transformer_spectrum_skip": "_spectrum_skip",
+        "minimax_h3_transformer_spectrum_forecast": "_spectrum_forecast",
+        "minimax_h3_transformer_adaln": "block_modulations",
+    }
 
 
 def test_without_spectrum_compile_is_what_it_was(compiled):

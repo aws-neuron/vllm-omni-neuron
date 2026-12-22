@@ -373,10 +373,13 @@ class SpectrumBackend(CacheBackend):
     debug_env = "VLLM_OMNI_SPECTRUM_DEBUG"
     #: Where a pipeline keeps its transformers. Wan2.2 holds a second expert in ``transformer_2``.
     transformer_attributes: tuple[str, ...] = ("transformer", "transformer_2")
+    #: Keys of the cache config that a subclass reads itself, with their ``spectrum_`` prefix. Any
+    #: other key with that prefix has to be a parameter.
+    own_keys: tuple[str, ...] = ()
 
     def __init__(self, config: Any):
         super().__init__(config)
-        self.params = SpectrumParams.from_mapping(config_mapping(config))
+        self.params = SpectrumParams.from_mapping(config_mapping(config), other_keys=self.own_keys)
         self.debug = os.environ.get(self.debug_env, "").strip().lower() not in _FALSE
 
     def transformers(self, pipeline: Any) -> list[tuple[str, torch.nn.Module]]:

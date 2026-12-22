@@ -124,6 +124,17 @@ def test_from_mapping_rejects_a_misspelt_key():
         SpectrumParams.from_mapping({"spectrum_warmup": 3})
 
 
+def test_from_mapping_leaves_the_keys_its_caller_reads():
+    config = {"spectrum_w": 0.5, "spectrum_mine": 1}
+    p = SpectrumParams.from_mapping(config, other_keys=("spectrum_mine",))
+    assert p == SpectrumParams(w=0.5)
+    with pytest.raises(ValueError, match="spectrum_mine"):
+        SpectrumParams.from_mapping(config)
+    # A key nobody reads is still an error, which then names the caller's keys too.
+    with pytest.raises(ValueError, match="spectrum_yours.*Valid keys: .*spectrum_mine"):
+        SpectrumParams.from_mapping({"spectrum_yours": 1}, other_keys=("spectrum_mine",))
+
+
 def test_from_mapping_of_nothing_is_the_defaults():
     assert SpectrumParams.from_mapping({}) == SpectrumParams()
 

@@ -148,7 +148,9 @@ latents. With the defaults, 14 of 50 steps run them: 0-4, 6, 8, 11, 15, 20, 25, 
 | `spectrum_taylor_order` | 1 | order of that Taylor predictor, 1 to 3; read only when `spectrum_w` is below 1 |
 
 The names and defaults are those of SGLang's Spectrum, which this follows. A key with the `spectrum_`
-prefix that is not in the table is an error. `spectrum_w: 1.0` is the forecast of the paper; the blend
+prefix that is not in the table is an error. Wan2.2 and MiniMax-H3, whose DiTs compile as one graph,
+take one more, `spectrum_split_epilogue` (see their model cards); HunyuanVideo-1.5 and FLUX.1 refuse
+it. `spectrum_w: 1.0` is the forecast of the paper; the blend
 comes from the reference repository, whose README recommends 0.5 to 1.0. Whatever the value, the
 device runs the same forecast graph: only the host-side weights change. On a GPU through upstream
 vLLM-Omni, `spectrum_w: 0.5` came closer to the uncached render than 1.0 in all four comparisons made

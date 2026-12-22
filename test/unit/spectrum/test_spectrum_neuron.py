@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of the Neuron side of Spectrum that no model needs: selection, the adapter registry,
-padding and the uploaded weights.
+"""Tests of the Neuron side of Spectrum that no model needs: selection, the adapter registry, the
+key of the split layout, padding and the uploaded weights.
 
 They run in CPU mode (``VLLM_NEURON_CPU_MODE=1``). Each model's adapter has its own tests, in
 ``test_spectrum_<model>.py``.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -121,6 +123,70 @@ def test_debug_comes_from_the_plugins_environment_variable(monkeypatch, value, e
     else:
         monkeypatch.setenv("VLLM_OMNI_NEURON_SPECTRUM_DEBUG", value)
     assert get_neuron_cache_backend("spectrum", {}).debug is expected
+
+
+# ----------------------------------------------------------------------------- the split layout
+
+
+def test_the_split_key_is_the_neuron_backends_own():
+    config = {"spectrum_split_epilogue": True, "spectrum_warmup_steps": 3}
+    backend = get_neuron_cache_backend("spectrum", config)
+    assert backend.split_epilogue is True
+    assert backend.params == core.SpectrumParams(warmup_steps=3)
+    assert get_neuron_cache_backend("spectrum", {}).split_epilogue is False
+    # Misspelt, it is an unknown key like any other. The generic backend does not know it at all.
+    with pytest.raises(ValueError, match="spectrum_split_epilog'.*spectrum_split_epilogue"):
+        get_neuron_cache_backend("spectrum", {"spectrum_split_epilog": True})
+    with pytest.raises(ValueError, match="Unknown Spectrum keys"):
+        generic.SpectrumBackend(config)
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_the_split_key_takes_true_or_false_only(value):
+    with pytest.raises(ValueError, match="spectrum_split_epilogue must be true or false"):
+        get_neuron_cache_backend("spectrum", {"spectrum_split_epilogue": value})
+
+
+def _pipeline_of(transformer_cls_name: str):
+    """A pipeline whose transformer has that class name and nothing else."""
+    return SimpleNamespace(transformer=type(transformer_cls_name, (torch.nn.Module,), {})())
+
+
+def test_only_a_dit_that_is_one_graph_can_be_split():
+    """The other two launch their output head apart from the blocks, or compile units."""
+    from vllm_omni_neuron.diffusion.models.flux import flux_transformer  # noqa: F401
+    from vllm_omni_neuron.diffusion.models.hunyuan_video_1_5 import (  # noqa: F401
+        hunyuan_video_1_5_transformer,
+    )
+    from vllm_omni_neuron.diffusion.models.minimax_h3 import minimax_h3_transformer  # noqa: F401
+    from vllm_omni_neuron.diffusion.models.wan2_2 import wan2_2_transformer  # noqa: F401
+
+    split = {"MiniMaxH3Transformer3DModel", "WanTransformer3DModel"}
+    assert spectrum_neuron.SPLIT_EPILOGUE_TRANSFORMERS == split
+    others = set(spectrum_neuron.NEURON_SPECTRUM_ADAPTERS) - split
+    assert others == {"NeuronFluxTransformer2DModel", "HunyuanVideo15Transformer3DModel"}
+    backend = get_neuron_cache_backend("spectrum", {"spectrum_split_epilogue": True})
+    for name in others:
+        pipeline = _pipeline_of(name)
+        with pytest.raises(NotImplementedError, match=f"spectrum_split_epilogue.*{name}"):
+            backend.enable(pipeline)
+        assert not hasattr(pipeline.transformer, "_hook_registry")  # refused before anything
+    with pytest.raises(NotImplementedError, match="not implemented for SomeTransformer"):
+        backend.enable(_pipeline_of("SomeTransformer"))
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_the_backend_marks_the_transformer_with_the_layout(value, monkeypatch):
+    monkeypatch.setattr(spectrum_neuron, "SPLIT_EPILOGUE_TRANSFORMERS", set())
+    monkeypatch.setattr(spectrum_neuron.NeuronSpectrumBackend, "adapters", adapters := {})
+    monkeypatch.setattr(spectrum_neuron, "NEURON_SPECTRUM_ADAPTERS", adapters)
+    adapter = generic.SpectrumAdapter(
+        build_context=lambda module: None, forecast=_compiled_forecast, error_fn=_compiled_error
+    )
+    spectrum_neuron.register_adapter("SomeTransformer", adapter, split_epilogue=value)
+    pipeline = _pipeline_of("SomeTransformer")
+    get_neuron_cache_backend("spectrum", {"spectrum_split_epilogue": value}).enable(pipeline)
+    assert pipeline.transformer._spectrum_split_epilogue is value
 
 
 # ----------------------------------------------------------------------------- the summary line

@@ -1430,6 +1430,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         block_modulations: tuple[torch.Tensor, ...],
         return_dict: bool = True,
         _return_block_output: bool = False,
+        _blocks_only: bool = False,
     ):
         """Upstream ``MiniMaxH3Transformer3DModel.forward``, with the block stack under CP and
         ``packed_sources`` (:func:`_packed_sources`, once per request) in place of ``text_indices``.
@@ -1438,7 +1439,8 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         ``block_modulations(timestep)``, run as its own graph (see ``compile``).
 
         ``_return_block_output`` adds the last block's output on this rank's rows to the two
-        outputs, as a third: what Spectrum stores (see ``_compile_spectrum``).
+        outputs, as a third: what Spectrum stores (see ``_compile_spectrum``). ``_blocks_only``
+        returns that output alone, without the epilogue.
         """
         if position_ids.ndim != 2 or position_ids.shape[-1] != 3:
             raise ValueError(
@@ -1485,6 +1487,8 @@ class MiniMaxH3Transformer3DModel(nn.Module):
                 sp_lengths,
                 block.adaln_proj.split(modulation),
             )
+        if _blocks_only:
+            return hidden_states
         outputs = self._epilogue(
             hidden_states, temb, timestep_indices, video_indices, audio_indices, sp_lengths
         )
@@ -1799,8 +1803,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
     # ------------------------------------------------------------------
     # Spectrum (``cache_backend: spectrum``). Its hook replaces ``forward`` and decides on the
     # host, step by step, whether the blocks run or their output is forecast. Each kind of step
-    # is one graph, so a step launches as many graphs as it does without Spectrum. The adapter
-    # is in ``minimax_h3/spectrum.py``.
+    # is one graph, so a step launches as many graphs as it does without Spectrum. (With
+    # ``spectrum_split_epilogue`` a step that runs the blocks launches one more.) The adapter is
+    # in ``minimax_h3/spectrum.py``.
     # ------------------------------------------------------------------
 
     def _compile_spectrum(self, *args, options=None, **kwargs) -> None:
@@ -1813,12 +1818,23 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         - ``<model_name>_spectrum_forecast``: the forecast alone. Only debug mode launches it,
           to compare a forecast with the real output.
 
+        With ``spectrum_split_epilogue`` (see ``NeuronSpectrumBackend``) the first is two graphs:
+        ``<model_name>_spectrum_blocks`` stops at the last block's output, and
+        ``<model_name>_spectrum_epilogue`` is the epilogue on it.
+
         The module itself is not compiled: its ``forward`` is the hook's, which runs on the
         host."""
         options = options or {}
         model_name = options.get("model_name", "minimax_h3_transformer")
+        if getattr(self, "_spectrum_split_epilogue", False):
+            full = (
+                ("_spectrum_blocks", "spectrum_blocks"),
+                ("_spectrum_epilogue", "spectrum_epilogue"),
+            )
+        else:
+            full = (("_spectrum_full", "spectrum"),)
         graphs = (
-            ("_spectrum_full", "spectrum"),
+            *full,
             ("_spectrum_skip", "spectrum_skip"),
             ("_spectrum_forecast", "spectrum_forecast"),
         )
@@ -1866,6 +1882,34 @@ class MiniMaxH3Transformer3DModel(nn.Module):
             packed_sources,
             block_modulations,
             _return_block_output=True,
+        )
+
+    def _spectrum_blocks(self, *inputs) -> torch.Tensor:
+        """``_spectrum_full`` up to the last block, on the same inputs, for
+        ``spectrum_split_epilogue``: the last block's output on this rank's rows."""
+        return MiniMaxH3Transformer3DModel.forward(self, *inputs, _blocks_only=True)
+
+    def _spectrum_epilogue(
+        self,
+        block_output: torch.Tensor,
+        timestep: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``forward``'s epilogue on the last block's output, the second graph of a step that
+        ``_spectrum_blocks`` began: ``(video_output, audio_output)``. It computes ``temb`` and
+        this rank's rows again, as ``_spectrum_skip`` does."""
+        real_rows, sp_lengths = self._spectrum_rows(
+            timestep_indices.shape[0], timestep_indices.device
+        )
+        return self._epilogue(
+            block_output,
+            self._time_embedding(timestep),
+            timestep_indices.index_select(0, real_rows),
+            video_indices,
+            audio_indices,
+            sp_lengths,
         )
 
     def _spectrum_rows(

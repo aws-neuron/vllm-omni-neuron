@@ -21,6 +21,12 @@ forecast, of both experts, go to the device on the first step of the request (``
 :func:`announce_experts`), not on the steps that forecast. The first forecast of a feature shape
 also copies the zeros of the open slots (``SlotFillers``).
 
+``spectrum_split_epilogue`` makes a step that runs the blocks two launches, the blocks and the
+output head, to measure what the second one costs (see ``NeuronSpectrumBackend``). The pipeline
+still waits once per step. Between two waits T2V under CFG-parallel then launches 8 graphs: the
+cast of the latents, these two, the CFG combine, the cast back and three of the scheduler. That is
+as many as the Lite runtime queues, so nothing can be added to such a step without another wait.
+
 Three things are particular to Wan2.2:
 
 - two experts. The high-noise transformer runs the first steps and the low-noise one the rest. Each
@@ -120,7 +126,9 @@ def build_context(
     The hook calls this in place of ``forward`` with that call's arguments, so the signature
     mirrors ``forward``; ``attention_kwargs`` and ``**kwargs`` are unused there too.
     """
-    results: list[tuple[torch.Tensor, tuple[torch.Tensor, ...]]] = []
+    call = (hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image)
+    split = getattr(module, "_spectrum_split_epilogue", False)
+    results: list[tuple[torch.Tensor | None, tuple[torch.Tensor, ...]]] = []
 
     def result(output: torch.Tensor, generated: tuple[torch.Tensor, ...]):
         """What ``forward`` returns for ``output``, with the K/V this call generated."""
@@ -131,19 +139,24 @@ def build_context(
         return Transformer2DModelOutput(sample=output)
 
     def run_blocks() -> torch.Tensor:
-        """Launch the whole DiT; keep its output for ``finalize`` and return the feature."""
-        call = (hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image)
+        """Launch the whole DiT; keep its output for ``finalize`` and return the feature. When the
+        step is split, launch the blocks alone, which leave the output to ``finalize``."""
+        graph = "blocks" if split else "full"
         if cross_attention_kv_cache is None:
-            output, feature, *generated = _graph(module, "full_cache_gen")(*call)
+            returned = _graph(module, f"{graph}_cache_gen")(*call)
         else:
-            output, feature = _graph(module, "full")(*call, cross_attention_kv_cache)
-            generated = []
+            returned = _graph(module, graph)(*call, cross_attention_kv_cache)
+        output, feature, *generated = (None, *returned) if split else returned
         results.append((output, tuple(generated)))
         return feature
 
     def finalize(feature: torch.Tensor):
-        """``forward``'s output on a step that ran the blocks: the same launch computed it."""
-        return result(*results[-1])
+        """``forward``'s output on a step that ran the blocks: the same launch computed it, or,
+        when the step is split, one more launch does."""
+        output, generated = results[-1]
+        if split:
+            (output,) = _graph(module, "epilogue")(feature, *call)
+        return result(output, generated)
 
     def skip(features: list[torch.Tensor], weights: torch.Tensor):
         """``forward``'s output on a step that skips the blocks: one launch."""
@@ -225,4 +238,5 @@ def register() -> None:
             error_fn=forecast_error,
             default_steps=40,  # as vLLM-Omni's Wan2.2 pipelines, T2V and I2V
         ),
+        split_epilogue=True,
     )

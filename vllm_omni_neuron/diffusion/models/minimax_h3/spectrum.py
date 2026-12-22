@@ -20,6 +20,11 @@ forecast go to the device on the first step (``upload_weights``), like the pipel
 coefficients, not on the steps that forecast. The first forecast of a feature shape also copies the
 zeros of the open slots (``SlotFillers``).
 
+``spectrum_split_epilogue`` makes a step that runs the blocks two launches of the DiT, the blocks
+and the epilogue, to measure what the second one costs (see ``NeuronSpectrumBackend``). The
+pipeline still keeps two steps in flight. With the scheduler update two such steps are 6 launches,
+or 8 without ``adaln_cache``, whose graph is then one more per step. The Lite runtime queues 8.
+
 The feature is the output of the last block on this rank: its CP slice of the packed sequence, and
 under sequence parallelism its 1/TP of that slice. The forecast is a weighted sum, row by row, so
 every rank forecasts its own rows.
@@ -138,11 +143,13 @@ def build_context(
     The hook calls this in place of ``forward`` with that call's arguments, so the signature
     mirrors ``forward``. ``block_modulations`` is read on the steps that run the blocks only.
     """
+    split = getattr(module, "_spectrum_split_epilogue", False)
     outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     def run_blocks() -> torch.Tensor:
-        """Launch the whole model; keep its output for ``finalize`` and return the feature."""
-        video_output, audio_output, feature = _graph(module, "full")(
+        """Launch the whole model; keep its output for ``finalize`` and return the feature. When
+        the step is split, launch the blocks alone, which leave the output to ``finalize``."""
+        returned = _graph(module, "blocks" if split else "full")(
             hidden_states,
             audio_hidden_states,
             encoder_hidden_states,
@@ -155,11 +162,21 @@ def build_context(
             packed_sources,
             block_modulations,
         )
+        if split:
+            return returned
+        video_output, audio_output, feature = returned
         outputs.append((video_output, audio_output))
         return feature
 
     def finalize(feature: torch.Tensor):
-        """``forward``'s output on a step that ran the blocks: the same launch computed it."""
+        """``forward``'s output on a step that ran the blocks: the same launch computed it, or,
+        when the step is split, one more launch does."""
+        if split:
+            outputs.append(
+                _graph(module, "epilogue")(
+                    feature, timestep, timestep_indices, video_indices, audio_indices
+                )
+            )
         return module._finish(outputs[-1], return_dict)
 
     def skip(features: list[torch.Tensor], weights: torch.Tensor):
@@ -237,4 +254,5 @@ def register() -> None:
             default_steps=50,  # as the pipeline's DEFAULT_NUM_STEPS
         ),
         forecast_per_call=True,
+        split_epilogue=True,
     )

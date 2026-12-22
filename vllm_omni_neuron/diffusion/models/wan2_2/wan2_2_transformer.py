@@ -1357,6 +1357,7 @@ class WanTransformer3DModel(nn.Module):
         _return_cross_attention_kv_cache: bool = False,
         pp_hidden_states: torch.Tensor | None = None,
         _return_block_output: bool = False,
+        _blocks_only: bool = False,
         **kwargs,
     ) -> torch.Tensor | Transformer2DModelOutput:
         """Run this pipeline-parallel stage's blocks.
@@ -1368,6 +1369,8 @@ class WanTransformer3DModel(nn.Module):
             _return_block_output: Return a tuple with the last block's output, as this rank
                 holds it, after the noise prediction: what Spectrum stores (see
                 ``compile_spectrum``).
+            _blocks_only: Stop after the last block and return its output in place of the noise
+                prediction, as a non-last stage does.
         """
         if getattr(self, "_lite_cache_dit_enabled", False):
             return self._forward_lite_cache_dit(
@@ -1460,7 +1463,7 @@ class WanTransformer3DModel(nn.Module):
             )
         block_output = hidden_states
 
-        if not self.is_last_pp_stage:
+        if _blocks_only or not self.is_last_pp_stage:
             if _return_cross_attention_kv_cache:
                 return (hidden_states, *cross_attention_kv_cache)
             return (hidden_states,)
@@ -1892,7 +1895,8 @@ class WanTransformer3DModel(nn.Module):
     # ------------------------------------------------------------------
     # Spectrum (``cache_backend: spectrum``). Its hook replaces ``forward`` and decides on the
     # host, step by step, whether the blocks run or their output is forecast. Each kind of step
-    # is one graph, so a forward is one launch, as it is without Spectrum. The adapter is in
+    # is one graph, so a forward is one launch, as it is without Spectrum. (With
+    # ``spectrum_split_epilogue`` a step that runs the blocks is two.) The adapter is in
     # ``wan2_2/spectrum.py``.
     # ------------------------------------------------------------------
 
@@ -1905,6 +1909,11 @@ class WanTransformer3DModel(nn.Module):
           first-step graph generates and returns them;
         - ``wan_transformer_spectrum_skip``: the forecast of that output and the output head on
           it, for a step that skips the blocks.
+
+        With ``spectrum_split_epilogue`` (see ``NeuronSpectrumBackend``) the first two stop at the
+        last block's output and are named ``wan_transformer_spectrum_blocks`` and
+        ``wan_transformer_spectrum_blocks_cache_gen``. ``wan_transformer_spectrum_epilogue`` is the
+        output head on that output.
         """
         base_options = dict(options or {})
         compile_kwargs = {
@@ -1912,11 +1921,19 @@ class WanTransformer3DModel(nn.Module):
             "dynamic": False,
             "fullgraph": True,
         }
-        graphs = (
-            ("full", "wan_transformer_spectrum"),
-            ("full_cache_gen", "wan_transformer_spectrum_cache_gen"),
-            ("skip", "wan_transformer_spectrum_skip"),
-        )
+        if getattr(self, "_spectrum_split_epilogue", False):
+            graphs = (
+                ("blocks", "wan_transformer_spectrum_blocks"),
+                ("blocks_cache_gen", "wan_transformer_spectrum_blocks_cache_gen"),
+                ("epilogue", "wan_transformer_spectrum_epilogue"),
+                ("skip", "wan_transformer_spectrum_skip"),
+            )
+        else:
+            graphs = (
+                ("full", "wan_transformer_spectrum"),
+                ("full_cache_gen", "wan_transformer_spectrum_cache_gen"),
+                ("skip", "wan_transformer_spectrum_skip"),
+            )
         for name, model_name in graphs:
             setattr(
                 self,
@@ -1971,6 +1988,65 @@ class WanTransformer3DModel(nn.Module):
             _return_cross_attention_kv_cache=True,
             _return_block_output=True,
         )
+
+    def _spectrum_blocks(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: torch.Tensor | None,
+        cross_attention_kv_cache: tuple[torch.Tensor, ...],
+    ) -> tuple[torch.Tensor]:
+        """``_spectrum_full`` up to the last block, for ``spectrum_split_epilogue``: the last
+        block's output on this rank's shard."""
+        return WanTransformer3DModel.forward(
+            self,
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_image,
+            return_dict=False,
+            cross_attention_kv_cache=cross_attention_kv_cache,
+            _blocks_only=True,
+        )
+
+    def _spectrum_blocks_cache_gen(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """``_spectrum_full_cache_gen`` up to the last block: its output, then the K/V."""
+        return WanTransformer3DModel.forward(
+            self,
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_image,
+            return_dict=False,
+            cross_attention_kv_cache=None,
+            _return_cross_attention_kv_cache=True,
+            _blocks_only=True,
+        )
+
+    def _spectrum_epilogue(
+        self,
+        block_output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: torch.Tensor | None,
+    ) -> tuple[torch.Tensor]:
+        """``forward``'s output head on the last block's output, the second graph of a step that
+        ``_spectrum_blocks`` began. As in ``_spectrum_skip``, ``hidden_states`` gives the latent
+        shape only and the condition embedder runs for ``temb``."""
+        if timestep.shape[0] == 1 and hidden_states.shape[0] > 1:
+            timestep = timestep.repeat(hidden_states.shape[0])
+        temb = self.condition_embedder(
+            timestep, encoder_hidden_states, encoder_hidden_states_image
+        )[0]
+        return (self._cache_dit_finalize(block_output, temb, hidden_states),)
 
     def _spectrum_skip(
         self,

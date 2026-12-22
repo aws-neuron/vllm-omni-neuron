@@ -29,7 +29,7 @@ The schedule and the forecast follow SGLang's implementation
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, NamedTuple
 
@@ -128,20 +128,28 @@ class SpectrumParams:
                 raise ValueError(f"Spectrum {name} must be at least 1.")
 
     @classmethod
-    def from_mapping(cls, config: Mapping[str, Any], prefix: str = "spectrum_") -> SpectrumParams:
+    def from_mapping(
+        cls,
+        config: Mapping[str, Any],
+        prefix: str = "spectrum_",
+        other_keys: Collection[str] = (),
+    ) -> SpectrumParams:
         """Build from the ``<prefix><field>`` keys of ``config``; other keys are left alone.
 
         A key that starts with ``prefix`` and names no field is an error, so that a misspelt key
-        does not silently fall back to the default.
+        does not silently fall back to the default. ``other_keys`` are keys with the prefix that
+        the caller reads itself: they are left alone too, and the error lists them as valid.
         """
         names = {f.name for f in fields(cls)}
         given = {
-            key[len(prefix) :]: value for key, value in config.items() if key.startswith(prefix)
+            key[len(prefix) :]: value
+            for key, value in config.items()
+            if key.startswith(prefix) and key not in other_keys
         }
         unknown = sorted(set(given) - names)
         if unknown:
             wrong = [prefix + name for name in unknown]
-            valid = ", ".join(prefix + name for name in sorted(names))
+            valid = ", ".join(sorted([*(prefix + name for name in names), *other_keys]))
             raise ValueError(f"Unknown Spectrum keys: {wrong}. Valid keys: {valid}.")
         for name in _FLOAT_FIELDS:
             if name in given and _is_int(given[name]):
