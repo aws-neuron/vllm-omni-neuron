@@ -52,6 +52,10 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.forward_context import (
+    set_forward_context_denoise_step_idx,
+    set_forward_context_denoise_total_steps,
+)
 from vllm_omni.quantization.component_config import resolve_component_quant_config
 
 from vllm_omni_neuron.diffusion.device import await_device_tensor
@@ -737,6 +741,11 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
             release_device_cache()
         t0 = time.perf_counter()
         for index, timestep in enumerate(timesteps):
+            # Where the loop is, published as upstream's MiniMax-H3 loop does. A cache backend
+            # reads it (Spectrum): the loop runs one step fewer than the request asks for, because
+            # the scheduler counts the terminal grid point.
+            set_forward_context_denoise_step_idx(index)
+            set_forward_context_denoise_total_steps(len(timesteps))
             # adaln_on_host computes them on the host; to(device) is a no-op otherwise.
             block_modulations = tuple(
                 m.to(self.device)
@@ -769,6 +778,8 @@ class NeuronMiniMaxH3Pipeline(nn.Module):
                 step_seconds.append(time.perf_counter() - t0)
                 t0 = time.perf_counter()
             previous = video_rows
+        set_forward_context_denoise_step_idx(None)
+        set_forward_context_denoise_total_steps(None)
         video_rows, audio_rows = video_rows.cpu(), audio_rows.cpu()
         if max_in_flight > 1:
             step_seconds.append(time.perf_counter() - t0)

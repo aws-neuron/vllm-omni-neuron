@@ -1,0 +1,34 @@
+# Spectrum smoke test for MiniMax-H3 — 64-core, TP8 x CP8 with SP. For a first, short run:
+#
+#   python examples/minimax_h3/run.py --num-frames 22 --num-inference-steps 10 \
+#     --stage-config examples/minimax_h3/minimax_h3_stage_spectrum_smoke.yaml --output h3_spectrum_smoke.mp4
+#
+# A request for 10 steps is 9 calls of the DiT. With the warm-up of 11 steps of
+# minimax_h3_stage_spectrum.yaml every one of them would run the blocks, so this config warms up for 2:
+# the blocks run on steps 0, 1, 3, 5 and 8, and steps 2, 4, 6 and 7 are forecast. Step 2 is the first
+# place the hook skips the blocks on the real DiT and the first compile of the graph
+# `minimax_h3_transformer_spectrum_skip`. Ten steps do not give a usable video; this is about
+# completing. See minimax_h3_stage_spectrum.yaml for the real config.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 10
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: MiniMaxH3ModularPipeline
+      dtype: bfloat16
+      vae_use_tiling: true
+      cache_backend: spectrum
+      cache_config:
+        spectrum_warmup_steps: 2
+      parallel_config:
+        tensor_parallel_size: 8
+        ring_degree: 8
+        cfg_parallel_size: 1
+        vae_patch_parallel_size: 64
+      model_config:
+        adaln_cache: true
+        tp_sequence_parallel: true
