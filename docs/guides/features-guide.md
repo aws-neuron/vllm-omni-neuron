@@ -55,6 +55,7 @@ The current release supports the Wan2.2 A14B model family, HunyuanVideo-1.5 text
 | Precision | FP8 (ROW_MX Projections) | T2V; Trainium3 only |
 | Acceleration | Cache-DiT | T2V; approximate, opt-in |
 | Acceleration | TeaCache | HunyuanVideo-1.5; approximate, opt-in through its TeaCache stage configs |
+| Acceleration | Spectrum | HunyuanVideo-1.5, Wan2.2 T2V and I2V, FLUX.1-dev, MiniMax-H3; approximate, opt-in through the Spectrum stage configs of each model; not yet run on Neuron, see the [HunyuanVideo-1.5 model card](../models/hunyuanvideo-1-5.md) |
 | Measurement | Warm end-to-end generation latency | T2V and I2V |
 | Generation | Real-time camera-controlled AR-Diffusion (`/v1/realtime/video`) | LingBot-World-V2 14B causal-fast; Trn2 and Trn3, LNC 1; see its [model card](../models/lingbot-world-v2.md) |
 

@@ -52,10 +52,13 @@ United Kingdom or South Korea. Review it before use.
 | | CFG parallelism (CFG variants) | ✅ |
 | | VAE tile parallelism | ✅ |
 | **Acceleration** | TeaCache (calibrated per variant) | ✅ |
+| | Spectrum step forecasting (fixed schedule, nothing to calibrate) | 🚧 |
 
 **Status legend:**
 
 - ✅ Supported: integrated and tested for HunyuanVideo-1.5
+- 🚧 Implemented, not yet run on Neuron: tested without a device and, for the algorithm, on a GPU
+  through upstream vLLM-Omni (see [Accuracy Evaluation](#accuracy-evaluation))
 - ❌ Not supported: image-to-video checkpoints are refused at load
 
 ### Recommended configuration
@@ -71,7 +74,7 @@ not a flag.
 CP is `ring_degree` in `parallel_config`; with CP > 1 attention runs as ring attention, and
 `engine_args.model_config.enable_ring_attention: false` selects K/V all-gather instead (each rank
 gathers every rank's keys and values and attends locally). Do not run the distilled variant with the CFG-parallel
-config: it has no second guidance branch. The TeaCache configs are listed in
+config: it has no second guidance branch. The TeaCache and Spectrum configs are listed in
 [`examples/hunyuan/README.md`](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/hunyuan/README.md#stage-config).
 
 The Qwen2.5-VL text encoder is staged in `/dev/shm` (about 17.8 GiB on 64 cores) when the model loads,
@@ -123,8 +126,20 @@ levels:
   check, not a comparison with another implementation) by per-frame SSIM: mean ≥ 0.85 and every
   frame ≥ 0.75. The TeaCache configs are compared against the uncached reference render.
 
+The Spectrum configs have not been rendered on Neuron yet. What has been checked is the part that does
+not depend on the device, on a GPU through upstream vLLM-Omni's HunyuanVideo-1.5 with the reference
+adapter in `test/reference/spectrum_gpu`: with every step set to run the blocks the latents equal an
+uncached run exactly, the blocks run on the planned steps, and with the defaults the mean per-frame
+SSIM against the uncached render was 0.94 and 0.97 for two seeds at 848x480 and 33 frames, and 0.95
+and 0.98 with `spectrum_w: 0.5`. Those numbers describe the algorithm on this model; they are not
+Neuron results.
+
 ## Known limitations
 
+- **Spectrum is not validated on Neuron.** Its graphs have been compiled without a device and never
+  executed. One limit is by design: a branch keeps at most 16 stored block outputs, so a schedule
+  with more block-running steps fits its forecast to the newest 16 (the `SPECTRUM_SUMMARY` line
+  counts the forecasts this changed).
 - **Deterministic sampling only.** A scheduler with `stochastic_sampling` raises
   `NotImplementedError` at the first denoise step, as does `cfg_normalize` on the CFG-parallel config.
   Every stage config sets `max_num_seqs: 1`, so requests run one at a time.

@@ -1,0 +1,30 @@
+# Spectrum for 480p_t2v (CFG, guidance 6.0) — 64-core, 480x848 / 121 frames.
+#
+# hunyuan_stage_tp4cp8cfg2_121f.yaml (TP4 x CP8 x CFG2) plus `cache_backend` and `cache_config`.
+# Each CFG replica keeps the history of its own branch. The schedule depends on the step count only, so
+# both replicas skip the same steps. Values and keys as in hunyuan_stage_tp4cp16_121f_spectrum.yaml.
+# Validated on a GPU with upstream vLLM-Omni through the reference adapter; not yet run on Neuron.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 480
+      width: 848
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      cache_backend: spectrum
+      cache_config:
+        spectrum_window_size: 2.0
+        spectrum_flex_window: 0.75
+        spectrum_warmup_steps: 5
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 8
+        cfg_parallel_size: 2

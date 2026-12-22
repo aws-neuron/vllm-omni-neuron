@@ -1,0 +1,45 @@
+# Spectrum for MiniMax-H3 — 64-core, TP8 x CP8 with SP.
+#
+# minimax_h3_stage.yaml plus `cache_backend`, `cache_config` and a default step count. Spectrum runs
+# the transformer blocks on a fixed subset of the denoise steps and forecasts their output on the
+# others. A request for 50 steps is 49 calls of the DiT, because the scheduler counts the terminal
+# grid point. With the values below the blocks run on 16 of them: steps 0-10, 15, 21, 28, 36 and 45.
+#
+# The schedule is SGLang's 50-step recipe for MiniMax-H3, not a calibration on Neuron. `spectrum_w: 0.5`
+# is not part of that recipe: it blends the forecast with a local Taylor predictor. On GPUs, with
+# upstream vLLM-Omni's MiniMax-H3 at 448x256 and 107 frames, the recipe alone gave a mean per-frame
+# SSIM against the uncached render of 0.843 for one of four seeds, below the plugin's bar of 0.85; with
+# `spectrum_w: 0.5` all four were above it (0.853 to 0.965). The weights are computed on the host, so
+# the blocks run on the same steps and a step launches the same graphs. Three more settings are fixed
+# for this model, as in SGLang: at most 8 block outputs are kept, the audio rows are held at the newest
+# of them, and the forecast of the video rows is averaged with it. A request that gives no
+# num_inference_steps runs the pipeline's 50. Not yet run on Neuron.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: MiniMaxH3ModularPipeline
+      dtype: bfloat16
+      vae_use_tiling: true
+      cache_backend: spectrum
+      cache_config:
+        # After `spectrum_warmup_steps` steps the blocks run once every floor(window) steps; the window
+        # starts at `spectrum_window_size` and grows by `spectrum_flex_window` each time they run.
+        spectrum_warmup_steps: 11
+        spectrum_window_size: 5.0
+        spectrum_flex_window: 1.0
+        # Weight of the forecast in (1 - w) * Taylor + w * Chebyshev; SGLang's default is 1.0.
+        spectrum_w: 0.5
+      parallel_config:
+        tensor_parallel_size: 8
+        ring_degree: 8
+        cfg_parallel_size: 1
+        vae_patch_parallel_size: 64
+      model_config:
+        adaln_cache: true
+        tp_sequence_parallel: true

@@ -1,0 +1,34 @@
+# Spectrum smoke test for 480p_t2v_distilled — 64-core, 480x848, 5 frames, 8 steps.
+#
+# A short run in which Spectrum already forecasts: with 3 warm-up steps and 8 steps in all, the blocks run
+# on steps 0, 1, 2, 4 and 6, and steps 3, 5 and 7 are forecast from 3, 4 and 5 stored features. It is the
+# first place the hook meets the real DiT and the first compile of the graph `hunyuan_spectrum_forecast`.
+# For a quick functional check only: 8 steps do not give a usable video (see hunyuan_stage_tp4cp16_121f.yaml).
+#
+#   VLLM_OMNI_NEURON_SPECTRUM_DEBUG=1 python examples/hunyuan/run.py \
+#     --stage-config hunyuan_stage_tp4cp16_spectrum_smoke.yaml --output hy_spectrum_smoke.mp4
+# Validated on a GPU with upstream vLLM-Omni through the reference adapter; not yet run on Neuron.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 8
+      height: 480
+      width: 848
+      num_frames: 5
+    runtime:
+      devices: "0-63"
+      # Same collective chunk as hunyuan_stage_tp4cp16_121f.yaml (see there).
+      env:
+        NEURON_RT_CC_CHUNK_SIZE: "16777216"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      cache_backend: spectrum
+      cache_config:
+        spectrum_warmup_steps: 3
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 16

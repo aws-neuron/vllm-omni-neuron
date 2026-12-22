@@ -92,7 +92,7 @@ all-gather instead. See the [model card](../../docs/models/hunyuanvideo-1-5.md#r
 
 ## Stage config
 
-Every config uses 64 cores (`devices: "0-63"`), `bfloat16` and 50 steps.
+Every config uses 64 cores (`devices: "0-63"`) and `bfloat16`, and 50 steps except the smoke test.
 
 | File | TP | CP | CFG | Use with |
 |---|---|---|---|---|
@@ -101,6 +101,10 @@ Every config uses 64 cores (`devices: "0-63"`), `bfloat16` and 50 steps.
 | `hunyuan_stage_tp4cp16_121f_teacache.yaml` | 4 | 16 | 1 | TeaCache: `480p_t2v_distilled`, 848x480, 121 frames |
 | `hunyuan_stage_tp4cp8cfg2_121f_teacache_480p.yaml` | 4 | 8 | 2 | TeaCache: `480p_t2v`, 848x480, 121 frames |
 | `hunyuan_stage_tp4cp8cfg2_121f_teacache_720p.yaml` | 4 | 8 | 2 | TeaCache: `720p_t2v`, 1280x720, 121 frames |
+| `hunyuan_stage_tp4cp16_121f_spectrum.yaml` | 4 | 16 | 1 | Spectrum: `480p_t2v_distilled`, 848x480, 121 frames |
+| `hunyuan_stage_tp4cp8cfg2_121f_spectrum_480p.yaml` | 4 | 8 | 2 | Spectrum: `480p_t2v`, 848x480, 121 frames |
+| `hunyuan_stage_tp4cp8cfg2_121f_spectrum_720p.yaml` | 4 | 8 | 2 | Spectrum: `720p_t2v`, 1280x720, 121 frames |
+| `hunyuan_stage_tp4cp16_spectrum_smoke.yaml` | 4 | 16 | 1 | Spectrum smoke test: 5 frames, 8 steps |
 
 - CP is `ring_degree` in `parallel_config` and CFG parallelism is `cfg_parallel_size`. With CP > 1,
   attention runs as ring attention.
@@ -120,6 +124,50 @@ coefficients define the units of `rel_l1_thresh`.
 
 Each shipped TeaCache config is tested end to end against an uncached render: mean SSIM ≥ 0.85 and
 every frame ≥ 0.75.
+
+### Diffusion caching (Spectrum)
+
+Spectrum is also a stage-config setting: `cache_backend: spectrum` plus a `cache_config` with
+`spectrum_*` keys. It runs the transformer blocks on a fixed subset of the steps, and on every other
+step forecasts the video stream leaving the last block from the streams stored at the steps that ran
+them; the prologue and the output head run on every step. So the output differs from an uncached run.
+
+Which steps run the blocks depends on the step count and the keys below only, not on the prompt or the
+latents. With the defaults, 14 of 50 steps run them: 0-4, 6, 8, 11, 15, 20, 25, 31, 38 and 46.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `spectrum_warmup_steps` | 5 | leading steps that always run the blocks; at least 1 |
+| `spectrum_window_size` | 2.0 | after warm-up the blocks run once every `floor(window)` steps; this is the first window |
+| `spectrum_flex_window` | 0.75 | added to the window each time the blocks run, so the gaps widen |
+| `spectrum_m` | 4 | degree of the Chebyshev fit over the step index |
+| `spectrum_lam` | 0.1 | ridge strength of the fit |
+| `spectrum_tau_num_steps` | 50 | step count that maps a step index to the fit's time axis; keep at 50 |
+| `spectrum_history_size` | 100 | most recent block-running steps kept for the fit; at most 16 are kept on Neuron |
+| `spectrum_w` | 1.0 | weight of the Chebyshev forecast, 0 to 1; below 1 it is blended with a local Taylor predictor, `(1 - w) * taylor + w * chebyshev` |
+| `spectrum_taylor_order` | 1 | order of that Taylor predictor, 1 to 3; read only when `spectrum_w` is below 1 |
+
+The names and defaults are those of SGLang's Spectrum, which this follows. A key with the `spectrum_`
+prefix that is not in the table is an error. Wan2.2 and MiniMax-H3, whose DiTs compile as one graph,
+take one more, `spectrum_split_epilogue` (see their model cards); HunyuanVideo-1.5 and FLUX.1 refuse
+it. `spectrum_w: 1.0` is the forecast of the paper; the blend
+comes from the reference repository, whose README recommends 0.5 to 1.0. Whatever the value, the
+device runs the same forecast graph: only the host-side weights change. On a GPU through upstream
+vLLM-Omni, `spectrum_w: 0.5` came closer to the uncached render than 1.0 in all four comparisons made
+(two schedules, two seeds, 848x480 and 33 frames): 1.8 to 4.4 dB more PSNR on the same block-running
+steps. On Wan2.2 T2V and MiniMax-H3 (four seeds each) 0.5 also came closer on average, and for
+MiniMax-H3 it was the setting that kept every seed above the plugin's SSIM bar, so their example
+configs set it. That comparison has not been made on Neuron, and the default stays at SGLang's 1.0.
+Unlike TeaCache there is nothing to calibrate per variant or geometry.
+
+At the end of each request rank 0 prints one `SPECTRUM_SUMMARY` line per CFG branch it runs (under
+CFG-parallel only the positive one) with the steps that ran the blocks, the history cap, and how many
+forecasts used a history that the cap had cut (`capped_forecasts`, 0 with the defaults). `VLLM_OMNI_NEURON_SPECTRUM_DEBUG=1` also forecasts on
+those steps and adds the error of each forecast to the line, on every rank; that is two more graph
+launches and a host read per such step, so it is not for timing.
+
+Status: validated on a GPU with upstream vLLM-Omni through `test/reference/spectrum_gpu`; not yet run
+on Neuron. `hunyuan_stage_tp4cp16_spectrum_smoke.yaml` is the first thing to run there.
 
 ## Notes
 

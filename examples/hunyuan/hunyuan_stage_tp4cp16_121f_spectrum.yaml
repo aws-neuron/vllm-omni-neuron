@@ -1,0 +1,37 @@
+# Spectrum for 480p_t2v_distilled — 64-core, 480x848 / 121 frames.
+#
+# hunyuan_stage_tp4cp16_121f.yaml plus `cache_backend` and `cache_config`. Spectrum runs the transformer
+# blocks on a fixed subset of the denoise steps and forecasts their output on the others. With the values
+# below that is 14 of the 50 steps: 0-4, 6, 8, 11, 15, 20, 25, 31, 38 and 46.
+#
+# The values are SGLang's defaults, not a calibration for this variant or geometry: the schedule depends
+# on the step count only. Keys left out keep their defaults (see examples/hunyuan/README.md).
+# Validated on a GPU with upstream vLLM-Omni through the reference adapter; not yet run on Neuron.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 50
+      height: 480
+      width: 848
+      num_frames: 121
+    runtime:
+      devices: "0-63"
+      # Same collective chunk as hunyuan_stage_tp4cp16_121f.yaml (see there).
+      env:
+        NEURON_RT_CC_CHUNK_SIZE: "16777216"
+    engine_args:
+      model_class_name: HunyuanVideo15Pipeline
+      dtype: bfloat16
+      distributed_executor_backend: mp
+      cache_backend: spectrum
+      cache_config:
+        # After `spectrum_warmup_steps` steps the blocks run once every floor(window) steps; the window
+        # starts at `spectrum_window_size` and grows by `spectrum_flex_window` each time they run.
+        spectrum_window_size: 2.0
+        spectrum_flex_window: 0.75
+        spectrum_warmup_steps: 5
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 16

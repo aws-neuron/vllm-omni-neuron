@@ -65,11 +65,14 @@ settings.
 | | Temporal Chunking (VAE) | ✅ |
 | | Continuous request batching | Limited |
 | **Compilation** | torch.compile | ✅ |
+| **Acceleration** | Spectrum step forecasting (fixed schedule, nothing to calibrate) | 🚧 |
 
 **Status legend:**
 
 - ✅ Supported: integrated and tested for MiniMax-H3.
 - Limited: accepted, but concurrent requests run serially rather than as a batched forward pass
+- 🚧 Implemented, not yet run on Neuron: tested without a device, on a small DiT with random weights in
+  CPU mode (see [Known Limitations](#known-limitations))
 
 ## Configuration
 
@@ -215,6 +218,36 @@ the JavisScore synchrony metric, and its
 
 ## Known Limitations
 - The pipeline runs one request in each batch, and one video for each request.
+- **Spectrum is not validated on Neuron.** `cache_backend: spectrum`
+  (`examples/minimax_h3/minimax_h3_stage_spectrum.yaml`) runs the transformer blocks on a fixed subset
+  of the denoise steps and forecasts their output on the others; the keys are those of the
+  [HunyuanVideo-1.5 example](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/hunyuan/README.md).
+  With it a step is still one launch of the DiT: a step that runs the blocks launches the whole
+  model, with the last block's output as one more output of the graph, and a step that skips them
+  launches one graph with the forecast and the epilogue. `spectrum_split_epilogue: true` in
+  `cache_config` launches the blocks and the epilogue of the first kind of step as two graphs, to time
+  the two layouts against each other on a device; the schedule and the skipped steps stay the same.
+  Two such steps in a row then have 6 graphs in flight, and 8 with `adaln_cache: false`, which is all
+  that the Lite runtime queues. The weights of every forecast go to the
+  device on the first step. A request for 50 steps is 49 calls of the DiT; with the schedule of that
+  config, SGLang's 50-step recipe for this model, the blocks run on 16 of them. The config also sets
+  `spectrum_w: 0.5`, which blends the forecast with a local Taylor predictor (see below). Three settings are
+  fixed, as in SGLang: at most 8 block outputs are kept, the audio rows are held at the newest of
+  them instead of being forecast, and the forecast of the video rows is averaged with it. With
+  `adaln_cache: false` the AdaLN projections are still computed on the steps that skip the blocks,
+  where nothing reads them. The single-device layout (`compile_per_block`) is refused: it has no
+  HBM for the stored block outputs. What has been checked is the part that needs no device: on a
+  small DiT with random weights in CPU mode the whole-model graph gives the output of `forward`
+  exactly, the pipeline's loop runs the blocks on the planned steps, and the forecast compiles for
+  Trn2 and Trn3 in the form one rank of TP8 x CP8 traces. The algorithm was also checked on GPUs, on upstream vLLM-Omni's
+  MiniMax-H3 with the reference adapter in `test/reference/spectrum_gpu` and SGLang's settings for
+  H3: with every step set to run the blocks the video and the audio equal an uncached run exactly,
+  and the blocks ran on the 16 planned calls of the 50 that upstream's scheduler makes for 50 steps.
+  Against the uncached render, at 448x256 and 107 frames, the mean per-frame SSIM for four seeds was
+  0.84 to 0.97 with SGLang's recipe alone, one seed below the plugin's bar of 0.85, and 0.85 to 0.96
+  with `spectrum_w: 0.5`, every seed above it; the lowest single frame was 0.840. The held audio rows
+  gave a soundtrack close to the uncached one but not equal. Those numbers describe the algorithm on
+  this model; they are not Neuron results.
 
 ## Tutorials
 

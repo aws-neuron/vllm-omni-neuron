@@ -29,6 +29,10 @@ if TYPE_CHECKING:
     # HunyuanVideo-1.5 VAE: gather the decoded tiles to rank 0 through /dev/shm. Set 0 to gather
     # them on the device instead; if any rank sets 0, every rank gathers on the device.
     VLLM_OMNI_NEURON_HY_VAE_HOST_GATHER: bool = True
+    # If 1, the Spectrum cache backend also forecasts on the steps that run the transformer blocks and
+    # records the error of each forecast against the real block output. It adds two graph launches and
+    # a host read on each of those steps, so it is for inspection, not for timing.
+    VLLM_OMNI_NEURON_SPECTRUM_DEBUG: bool = False
     # --- LTX-2: operational settings ---
     # The ranks that decode no video tile, for example "0,32-47" ("" for none). Unset: see
     # ltx2_neuron_vae.default_skip_ranks.
@@ -211,6 +215,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_OMNI_NEURON_REQUIRE_NKI_KERNELS": lambda: _get_bool(
         "VLLM_OMNI_NEURON_REQUIRE_NKI_KERNELS", False
     ),
+    "VLLM_OMNI_NEURON_SPECTRUM_DEBUG": lambda: _get_bool("VLLM_OMNI_NEURON_SPECTRUM_DEBUG", False),
 }
 
 

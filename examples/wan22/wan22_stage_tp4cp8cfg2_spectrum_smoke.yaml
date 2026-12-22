@@ -1,0 +1,36 @@
+# Spectrum smoke test for Wan2.2 T2V — 64-core, TP4 x CP8 x CFG2. For a first, short run:
+#
+#   python examples/wan22/run.py --dev \
+#     --stage-config examples/wan22/wan22_stage_tp4cp8cfg2_spectrum_smoke.yaml --output wan_spectrum_smoke.mp4
+#
+# `--dev` renders 5 frames at 128x208 in 10 steps: the high-noise expert runs steps 0-4 and the
+# low-noise expert steps 5-9. With the default warm-up of 5 steps every one of them would run the
+# blocks, so this config warms up for 2: the blocks run on steps 0, 1, 3 and on steps 5, 6, 8, and
+# steps 2, 4, 7 and 9 are forecast. Step 2 is the first place the hook skips the blocks on the real
+# DiT and the first compile of the graph `wan_transformer_spectrum_skip`. Ten steps do not give a
+# usable video; this is about completing. See wan22_stage_tp4cp8cfg2_spectrum.yaml for the real
+# config.
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    default_sampling_params:
+      num_inference_steps: 10
+    runtime:
+      devices: "0-63"
+    engine_args:
+      model_class_name: Wan22Pipeline
+      dtype: bfloat16
+      boundary_ratio: 0.875
+      flow_shift: 5.0
+      vae_use_tiling: true
+      cache_backend: spectrum
+      cache_config:
+        spectrum_warmup_steps: 2
+      model_config:
+        tp_sequence_parallel: true
+      parallel_config:
+        tensor_parallel_size: 4
+        ring_degree: 8
+        cfg_parallel_size: 2
+        vae_patch_parallel_size: 16
