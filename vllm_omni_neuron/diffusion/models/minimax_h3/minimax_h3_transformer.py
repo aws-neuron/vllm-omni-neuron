@@ -61,6 +61,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel as DiffusersMiniMaxH3Transformer3DModel,
 )
+from diffusers.modular_pipelines.minimax_h3.modular_pipeline import MINIMAX_H3_AUDIO_TAG
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -1428,12 +1429,18 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         packed_sources: torch.Tensor,
         block_modulations: tuple[torch.Tensor, ...],
         return_dict: bool = True,
+        _return_block_output: bool = False,
+        _blocks_only: bool = False,
     ):
         """Upstream ``MiniMaxH3Transformer3DModel.forward``, with the block stack under CP and
         ``packed_sources`` (:func:`_packed_sources`, once per request) in place of ``text_indices``.
 
         ``block_modulations`` is
         ``block_modulations(timestep)``, run as its own graph (see ``compile``).
+
+        ``_return_block_output`` adds the last block's output on this rank's rows to the two
+        outputs, as a third: what Spectrum stores (see ``_compile_spectrum``). ``_blocks_only``
+        returns that output alone, without the epilogue.
         """
         if position_ids.ndim != 2 or position_ids.shape[-1] != 3:
             raise ValueError(
@@ -1480,12 +1487,14 @@ class MiniMaxH3Transformer3DModel(nn.Module):
                 sp_lengths,
                 block.adaln_proj.split(modulation),
             )
-        return self._finish(
-            self._epilogue(
-                hidden_states, temb, timestep_indices, video_indices, audio_indices, sp_lengths
-            ),
-            return_dict,
+        if _blocks_only:
+            return hidden_states
+        outputs = self._epilogue(
+            hidden_states, temb, timestep_indices, video_indices, audio_indices, sp_lengths
         )
+        if _return_block_output:
+            return (*outputs, hidden_states)
+        return self._finish(outputs, return_dict)
 
     def _static_geometry(self, seq_len: int) -> tuple[int, tuple[int, int] | None]:
         """The pad count and, under SP, the CP slice's ``(real, padded)`` length: Python values
@@ -1497,6 +1506,20 @@ class MiniMaxH3Transformer3DModel(nn.Module):
             return num_pad, None
         cp_len = (seq_len + num_pad) // self.cp_size
         return num_pad, (cp_len, sp_padded_len(cp_len, self.tp_size * get_logical_nc_config()))
+
+    def _rank_rows(self, padded_len: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's rows of a padded sequence of ``padded_len`` rows: its CP slice, and the
+        rows of the slice the blocks carry (1/TP of it under SP, else all of it)."""
+        cp_rank = 0
+        if self.cp_size > 1:
+            cp_rank = self.cp_group.rank_in_group_tensor.to(torch.int64)
+        tp_rank = None
+        if self.sequence_parallel:
+            tp_rank = self.tp_coord.rank_in_group_tensor.to(torch.int64)
+        cp_rows, rows, _ = _local_rows(
+            padded_len, device, self.cp_size, cp_rank, self.tp_size, tp_rank
+        )
+        return cp_rows, rows
 
     def _prologue(
         self,
@@ -1517,16 +1540,8 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         num_pad, _ = self._static_geometry(seq_len)
         if num_pad:
             position_ids = F.pad(position_ids, (0, 0, 0, num_pad))
-        cp_rank = 0
-        if self.cp_size > 1:
-            cp_rank = self.cp_group.rank_in_group_tensor.to(torch.int64)
-        tp_rank = None
-        if self.sequence_parallel:
-            tp_rank = self.tp_coord.rank_in_group_tensor.to(torch.int64)
         # RoPE covers the CP slice attention runs on; the blocks carry `rows`, 1/TP of it under SP.
-        cp_rows, rows, _ = _local_rows(
-            position_ids.shape[0], position_ids.device, self.cp_size, cp_rank, self.tp_size, tp_rank
-        )
+        cp_rows, rows = self._rank_rows(position_ids.shape[0], position_ids.device)
         kv_valid = None
         if num_pad:
             kv_valid = (cp_rows < seq_len).to(encoder_hidden_states.dtype)[None]
@@ -1764,12 +1779,15 @@ class MiniMaxH3Transformer3DModel(nn.Module):
 
         ``compile_per_block`` compiles a prologue, the transformer blocks (one graph, shared by
         all 50) and an epilogue instead of the whole model; ``adaln_on_host`` does not compile
-        ``block_modulations``, which then runs on the host."""
+        ``block_modulations``, which then runs on the host. With Spectrum enabled the whole
+        model compiles as the graphs of ``_compile_spectrum``."""
         kwargs = dict(kwargs)
         options = kwargs.pop("options", None) or {}
         model_name = options.get("model_name", "minimax_h3_transformer")
         if self.config.compile_per_block:
             self._compile_stages(*args, options=options, **kwargs)
+        elif getattr(self, "_spectrum_enabled", False):
+            self._compile_spectrum(*args, options=options, **kwargs)
         else:
             super().compile(*args, options=options, **kwargs)
         if self.config.adaln_on_host:
@@ -1780,6 +1798,180 @@ class MiniMaxH3Transformer3DModel(nn.Module):
             *args,
             options={**options, "model_name": f"{model_name}_adaln"},
             **kwargs,
+        )
+
+    # ------------------------------------------------------------------
+    # Spectrum (``cache_backend: spectrum``). Its hook replaces ``forward`` and decides on the
+    # host, step by step, whether the blocks run or their output is forecast. Each kind of step
+    # is one graph, so a step launches as many graphs as it does without Spectrum. (With
+    # ``spectrum_split_epilogue`` a step that runs the blocks launches one more.) The adapter is
+    # in ``minimax_h3/spectrum.py``.
+    # ------------------------------------------------------------------
+
+    def _compile_spectrum(self, *args, options=None, **kwargs) -> None:
+        """What ``compile`` compiles in place of the whole model when Spectrum is enabled:
+
+        - ``<model_name>_spectrum``: ``forward`` with the last block's output on this rank's
+          rows as a third output, for a step that runs the blocks;
+        - ``<model_name>_spectrum_skip``: the forecast of that output and the epilogue on it,
+          for a step that skips them;
+        - ``<model_name>_spectrum_forecast``: the forecast alone. Only debug mode launches it,
+          to compare a forecast with the real output.
+
+        With ``spectrum_split_epilogue`` (see ``NeuronSpectrumBackend``) the first is two graphs:
+        ``<model_name>_spectrum_blocks`` stops at the last block's output, and
+        ``<model_name>_spectrum_epilogue`` is the epilogue on it.
+
+        The module itself is not compiled: its ``forward`` is the hook's, which runs on the
+        host."""
+        options = options or {}
+        model_name = options.get("model_name", "minimax_h3_transformer")
+        if getattr(self, "_spectrum_split_epilogue", False):
+            full = (
+                ("_spectrum_blocks", "spectrum_blocks"),
+                ("_spectrum_epilogue", "spectrum_epilogue"),
+            )
+        else:
+            full = (("_spectrum_full", "spectrum"),)
+        graphs = (
+            *full,
+            ("_spectrum_skip", "spectrum_skip"),
+            ("_spectrum_forecast", "spectrum_forecast"),
+        )
+        for method, suffix in graphs:
+            setattr(
+                self,
+                f"_compiled{method}",
+                torch.compile(
+                    # From the class's method, so compiling twice does not wrap a compiled graph.
+                    getattr(type(self), method).__get__(self),
+                    *args,
+                    options={**options, "model_name": f"{model_name}_{suffix}"},
+                    **kwargs,
+                ),
+            )
+
+    def _spectrum_full(
+        self,
+        hidden_states: torch.Tensor,
+        audio_hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        timestep: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        token_tags: torch.Tensor,
+        position_ids: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+        packed_sources: torch.Tensor,
+        block_modulations: tuple[torch.Tensor, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """A step that runs the blocks: ``forward``'s ``(video_output, audio_output)`` and, third,
+        the last block's output on this rank's rows, which Spectrum stores and forecasts."""
+        # The class's forward, because the hook has replaced the instance's.
+        return MiniMaxH3Transformer3DModel.forward(
+            self,
+            hidden_states,
+            audio_hidden_states,
+            encoder_hidden_states,
+            timestep,
+            timestep_indices,
+            token_tags,
+            position_ids,
+            video_indices,
+            audio_indices,
+            packed_sources,
+            block_modulations,
+            _return_block_output=True,
+        )
+
+    def _spectrum_blocks(self, *inputs) -> torch.Tensor:
+        """``_spectrum_full`` up to the last block, on the same inputs, for
+        ``spectrum_split_epilogue``: the last block's output on this rank's rows."""
+        return MiniMaxH3Transformer3DModel.forward(self, *inputs, _blocks_only=True)
+
+    def _spectrum_epilogue(
+        self,
+        block_output: torch.Tensor,
+        timestep: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``forward``'s epilogue on the last block's output, the second graph of a step that
+        ``_spectrum_blocks`` began: ``(video_output, audio_output)``. It computes ``temb`` and
+        this rank's rows again, as ``_spectrum_skip`` does."""
+        real_rows, sp_lengths = self._spectrum_rows(
+            timestep_indices.shape[0], timestep_indices.device
+        )
+        return self._epilogue(
+            block_output,
+            self._time_embedding(timestep),
+            timestep_indices.index_select(0, real_rows),
+            video_indices,
+            audio_indices,
+            sp_lengths,
+        )
+
+    def _spectrum_rows(
+        self, seq_len: int, device: torch.device
+    ) -> tuple[torch.Tensor, tuple[int, int] | None]:
+        """This rank's rows of a packed sequence of ``seq_len`` rows, as ``_prologue`` selects
+        them: each row's index in the sequence (a pad row repeats the last one) and, under SP,
+        the CP slice's ``(real, padded)`` length."""
+        num_pad, sp_lengths = self._static_geometry(seq_len)
+        _, rows = self._rank_rows(seq_len + num_pad, device)
+        return rows.clamp(max=seq_len - 1), sp_lengths
+
+    @staticmethod
+    def _spectrum_weighted_rows(
+        weights: torch.Tensor, row_tags: torch.Tensor, history: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        """``sum_k w[k] * history[k]`` with the weights of each row's kind, accumulated in FP32
+        and cast back once. ``weights`` is ``[2, len(history)]`` FP32: row 1 weights the audio
+        rows (``row_tags`` says which they are) and row 0 every other row."""
+        audio = (row_tags == MINIMAX_H3_AUDIO_TAG)[None, :, None]
+        row_weights = torch.where(audio, weights[1], weights[0])
+        acc = history[0].float() * row_weights[..., 0:1]
+        for k in range(1, len(history)):
+            acc = acc + history[k].float() * row_weights[..., k : k + 1]
+        return acc.to(history[0].dtype)
+
+    def _spectrum_forecast(
+        self, weights: torch.Tensor, token_tags: torch.Tensor, *history: torch.Tensor
+    ) -> torch.Tensor:
+        """Spectrum's forecast of the last block's output on this rank's rows: a weighted sum of
+        the stored outputs ``history``.
+
+        The audio rows have weights of their own because MiniMax-H3 holds them at the newest
+        stored output and forecasts only the video rows (see the adapter).
+        """
+        real_rows, _ = self._spectrum_rows(token_tags.shape[0], token_tags.device)
+        return self._spectrum_weighted_rows(weights, token_tags.index_select(0, real_rows), history)
+
+    def _spectrum_skip(
+        self,
+        weights: torch.Tensor,
+        token_tags: torch.Tensor,
+        timestep: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+        *history: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A step that skips the blocks: the forecast of the last block's output
+        (``_spectrum_forecast``) and ``forward``'s epilogue on it, ``(video_output,
+        audio_output)``."""
+        real_rows, sp_lengths = self._spectrum_rows(token_tags.shape[0], token_tags.device)
+        feature = self._spectrum_weighted_rows(
+            weights, token_tags.index_select(0, real_rows), history
+        )
+        return self._epilogue(
+            feature,
+            self._time_embedding(timestep),
+            timestep_indices.index_select(0, real_rows),
+            video_indices,
+            audio_indices,
+            sp_lengths,
         )
 
     def load_weights(
@@ -1830,3 +2022,15 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
         if self.cp_size > 1 and exact:
             logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
+
+
+# Register the Spectrum adapter on import. spectrum does not import this module at all: it reaches
+# the DiT through the instance it is handed.
+try:
+    from vllm_omni_neuron.diffusion.models.minimax_h3.spectrum import (
+        register as _register_spectrum,
+    )
+
+    _register_spectrum()
+except Exception as exc:  # pragma: no cover - Spectrum is optional
+    logger.warning("Spectrum adapter for MiniMax-H3 not registered: %s", exc)

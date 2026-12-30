@@ -1,0 +1,2 @@
+[vllm_omni.general_plugins]
+spectrum_gpu_ref = spectrum_gpu_ref:register

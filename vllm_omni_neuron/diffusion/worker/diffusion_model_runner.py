@@ -9,12 +9,12 @@ from collections.abc import Callable
 import torch
 from vllm.config import LoadConfig
 from vllm_neuron import envs
-from vllm_omni.diffusion.cache.selector import get_cache_backend
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
+from vllm_omni_neuron.diffusion.cache import get_neuron_cache_backend
 from vllm_omni_neuron.diffusion.precompile import precompile_cases, precompile_requests
 from vllm_omni_neuron.diffusion.worker import compile_cache
 from vllm_omni_neuron.lite_compat import is_lite_runtime
@@ -118,8 +118,9 @@ class NeuronDiffusionModelRunner(DiffusionModelRunner):
             self.pipeline.to(self.device)
             logger.info("NeuronDiffusionModelRunner: pipeline moved to %s.", self.device)
 
-        # Setup cache backend (mirrors base DiffusionModelRunner.load_model)
-        self.cache_backend = get_cache_backend(
+        # Setup cache backend (mirrors base DiffusionModelRunner.load_model). The plugin's selector
+        # adds its own backends and passes every other name to vLLM-Omni's.
+        self.cache_backend = get_neuron_cache_backend(
             self.od_config.cache_backend, self.od_config.cache_config
         )
         if self.cache_backend is not None:

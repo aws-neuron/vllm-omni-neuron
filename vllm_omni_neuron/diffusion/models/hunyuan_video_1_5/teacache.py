@@ -176,6 +176,9 @@ class LiteTeaCacheHook(TeaCacheHook):
     video-stream-only context (``encoder_hidden_states=None``) with no ``extra_states``.
     """
 
+    #: Read by the DiT's ``apply_compiler`` under Lite: this hook's device math is compiled.
+    lite_safe = True
+
     # new_forward and _should_compute_full_transformer follow upstream (vllm-omni 0.32.0), except that
     # tensor arithmetic goes through _compiled_graph and the input stream is referenced, not cloned (the
     # compiled blocks never write their inputs). Upstream's sequence-parallel averaging of the L1 stats

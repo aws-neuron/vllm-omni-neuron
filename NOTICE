@@ -15,6 +15,11 @@ The FLUX Action NOTICE file reads:
   Model components retain their Black Forest Labs copyright and Apache-2.0 notices.
   Model weights and datasets are separate artifacts; this repository includes neither.
 
+This product includes software derived from SGLang
+(https://github.com/sgl-project/sglang, commit 285fab5a1c4f3564f2d4d5b0261fa7aa1acbdeb1),
+licensed under the Apache License, Version 2.0. The derived file names the original files:
+  vllm_omni_neuron/diffusion/cache/spectrum/core.py
+
 This product includes example data from LingBot-World
 (https://github.com/Robbyant/lingbot-world, examples/00), licensed under the Apache License,
 Version 2.0, unmodified:
