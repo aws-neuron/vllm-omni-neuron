@@ -332,7 +332,8 @@ class NeuronSpectrumBackend(SpectrumBackend):
                         f"{SPLIT_EPILOGUE_KEY} splits the graph of a whole DiT, and {name} is not "
                         f"compiled as one. Supported: {sorted(SPLIT_EPILOGUE_TRANSFORMERS)}."
                     )
-        super().enable(pipeline)
         for transformer in transformers:
-            # Read when the DiT compiles, which is after this, and on every call.
+            # Before the adapters' ``install``, which may refuse the split for a DiT's other
+            # options. Read again when the DiT compiles and on every call.
             transformer._spectrum_split_epilogue = self.split_epilogue
+        super().enable(pipeline)

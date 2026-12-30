@@ -23,7 +23,9 @@ zeros of the open slots (``SlotFillers``).
 ``spectrum_split_epilogue`` makes a step that runs the blocks two launches of the DiT, the blocks
 and the epilogue, to measure what the second one costs (see ``NeuronSpectrumBackend``). The
 pipeline still keeps two steps in flight. With the scheduler update two such steps are 6 launches,
-or 8 without ``adaln_cache``, whose graph is then one more per step. The Lite runtime queues 8.
+and the Lite runtime queues 8. With neither ``adaln_cache`` nor ``adaln_on_host`` every step also
+launches the graph of the AdaLN projections. Two split steps would then fill the queue, and one more
+launch before the loop would overflow it, so :func:`install` refuses the split there.
 
 The feature is the output of the last block on this rank: its CP slice of the packed sequence, and
 under sequence parallelism its 1/TP of that slice. The forecast is a weighted sum, row by row, so
@@ -88,13 +90,24 @@ def install(transformer) -> None:
     """Mark the DiT for its ``compile``: compile the Spectrum graphs, not the whole model.
 
     Raises:
-        NotImplementedError: the DiT runs block by block (``compile_per_block``).
+        NotImplementedError: the DiT runs block by block (``compile_per_block``), or
+            ``spectrum_split_epilogue`` is on and every step launches the AdaLN graph too.
     """
-    if getattr(getattr(transformer, "config", None), "compile_per_block", False):
+    config = getattr(transformer, "config", None)
+    if getattr(config, "compile_per_block", False):
         raise NotImplementedError(
             "Spectrum does not support compile_per_block, the single-device layout of MiniMax-H3: "
             "it keeps up to 8 block outputs in HBM, which that layout has no room for. Disable the "
             "cache backend, or use a layout that compiles the whole model."
+        )
+    if getattr(transformer, "_spectrum_split_epilogue", False) and not (
+        config.adaln_cache or config.adaln_on_host
+    ):
+        raise NotImplementedError(
+            "On MiniMax-H3 spectrum_split_epilogue needs adaln_cache: true (or adaln_on_host: true) "
+            "in model_config. Without them every step also launches the graph of the AdaLN "
+            "projections, and the two steps in flight would fill the 8 launches that the Lite "
+            "runtime queues."
         )
     transformer._spectrum_enabled = True
 

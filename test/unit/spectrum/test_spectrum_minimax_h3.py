@@ -478,6 +478,20 @@ def test_the_single_device_layout_is_refused():
     assert getattr(dit, "_hook_registry", None) is None or _hook(dit) is None
 
 
+def test_the_split_is_refused_where_every_step_launches_the_adaln_graph():
+    """Two split steps would then fill the Lite runtime's queue (see the launches in flight below)."""
+    config = {"spectrum_split_epilogue": True}
+    dit = _tiny_h3()
+    with pytest.raises(NotImplementedError, match="spectrum_split_epilogue needs adaln_cache"):
+        _enabled(dit, 8, config)
+    assert not getattr(dit, "_spectrum_enabled", False)
+    assert getattr(dit, "_hook_registry", None) is None or _hook(dit) is None
+    for option in ("adaln_cache", "adaln_on_host"):  # no such launch in the loop
+        dit = _tiny_h3(**{option: True})
+        _enabled(dit, 8, config)
+        assert dit._spectrum_enabled is True and dit._spectrum_split_epilogue is True
+
+
 @torch.no_grad()
 @pytest.mark.parametrize("keyframes", [(), ("first",)])
 def test_a_hooked_dit_runs_the_blocks_on_the_planned_steps(keyframes):
@@ -500,7 +514,7 @@ def test_a_hooked_dit_runs_the_blocks_on_the_planned_steps(keyframes):
 @torch.no_grad()
 def test_with_the_epilogue_split_off_every_step_gives_the_same_output(capsys):
     dit = _tiny_h3()
-    split = _twin(dit)
+    split = _twin(dit, adaln_cache=True)
     r = _request()
     _enabled(dit, 8)
     _enabled(split, 8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": True})
@@ -684,16 +698,17 @@ def test_the_loop_publishes_its_steps_and_clears_them_afterwards():
 
 @torch.no_grad()
 @pytest.mark.parametrize("keyframes", [(), ("first",)])
-@pytest.mark.parametrize("adaln_cache", [False, True])
-@pytest.mark.parametrize("split", [False, True])
-def test_with_warmup_covering_the_run_the_loop_gives_the_plain_result(
-    keyframes, adaln_cache, split
-):
+@pytest.mark.parametrize(
+    ("adaln", "split"),
+    [(None, False), ("adaln_cache", False), ("adaln_cache", True), ("adaln_on_host", True)],
+)
+def test_with_warmup_covering_the_run_the_loop_gives_the_plain_result(keyframes, adaln, split):
     """The check to run first on a device: every step runs the whole-model graph of Spectrum, or
     its two halves."""
-    dit = _tiny_h3(adaln_cache=adaln_cache)
+    options = {adaln: True} if adaln else {}
+    dit = _tiny_h3(**options)
     r = _request(keyframes)
-    expected = _denoise(_pipeline(_twin(dit, adaln_cache=adaln_cache)), r, 10)
+    expected = _denoise(_pipeline(_twin(dit, **options)), r, 10)
     pipeline = _pipeline(dit)
     config = {"spectrum_warmup_steps": 50, "spectrum_split_epilogue": split}
     backend = get_neuron_cache_backend("spectrum", config)
@@ -705,14 +720,17 @@ def test_with_warmup_covering_the_run_the_loop_gives_the_plain_result(
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("adaln_cache", [True, False])
-def test_the_launches_in_flight_fit_the_lite_runtimes_queue(adaln_cache, launch_queue, monkeypatch):
-    """The loop keeps two steps in flight, and the adapter adds no wait of its own."""
+@pytest.mark.parametrize("adaln", ["adaln_cache", "adaln_on_host", None])
+def test_the_launches_in_flight_leave_room_in_the_lite_runtimes_queue(
+    adaln, launch_queue, monkeypatch
+):
+    """The loop keeps two steps in flight, and the adapter adds no wait of its own. There is room for
+    one launch more, before the loop."""
 
     def run(split: bool):
         queue = launch_queue()
         monkeypatch.setattr(h3_pipeline, "await_device_tensor", queue.wait)
-        dit = _tiny_h3(adaln_cache=adaln_cache)
+        dit = _tiny_h3(**({adaln: True} if adaln else {}))
         pipeline = _pipeline(dit)
         config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
         backend = get_neuron_cache_backend("spectrum", config)
@@ -725,14 +743,20 @@ def test_the_launches_in_flight_fit_the_lite_runtimes_queue(adaln_cache, launch_
         return queue.deepest, [name for name in queue.launched if name.startswith(prefix)]
 
     whole, whole_launches = run(split=False)
-    split, split_launches = run(split=True)
     assert whole_launches.count("minimax_h3_transformer_spectrum") == 5
+    assert len(whole_launches) == 9
+    if adaln is None:
+        # Every step launches the AdaLN graph too. Split, two steps would be two launches more, all
+        # that the queue takes.
+        assert whole + 2 == LITE_QUEUE
+        with pytest.raises(NotImplementedError, match="adaln_cache"):
+            run(split=True)
+        return
+    split, split_launches = run(split=True)
     assert split_launches.count("minimax_h3_transformer_spectrum_blocks") == 5
     assert split_launches.count("minimax_h3_transformer_spectrum_epilogue") == 5
-    assert len(split_launches) == len(whole_launches) + 5 == 14
-    # One launch more in each of the two steps: 4 become 6 with adaln_cache, and 6 become 8, all
-    # the queue takes, without it.
-    assert whole + 2 == split <= LITE_QUEUE
+    assert len(split_launches) == len(whole_launches) + 5
+    assert whole + 2 == split < LITE_QUEUE  # one launch more in each of the two steps
 
 
 @torch.no_grad()
@@ -774,7 +798,7 @@ def traced():
 @pytest.mark.parametrize("split", [False, True])
 def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(split, traced):
     """In CPU mode the backend runs the traced graph on the CPU: this covers the trace, not neuronx-cc."""
-    dit = _tiny_h3()
+    dit = _tiny_h3(adaln_cache=True)
     plain = _twin(dit)
     r = _request()
     backend = _enabled(dit, 8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split})
@@ -846,7 +870,7 @@ def test_with_spectrum_compile_names_its_graphs_and_leaves_the_module_uncompiled
 
 
 def test_with_the_epilogue_split_off_two_graphs_replace_the_whole_model(compiled):
-    dit = _tiny_h3()
+    dit = _tiny_h3(adaln_cache=True)
     _enabled(dit, 8, {"spectrum_split_epilogue": True})
     dit.compile(backend="some-backend", options={"model_name": "minimax_h3_transformer"})
     assert {name: fn for name, (fn, _) in compiled.items()} == {

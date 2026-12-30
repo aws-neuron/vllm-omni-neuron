@@ -227,8 +227,9 @@ the JavisScore synchrony metric, and its
   launches one graph with the forecast and the epilogue. `spectrum_split_epilogue: true` in
   `cache_config` launches the blocks and the epilogue of the first kind of step as two graphs, to time
   the two layouts against each other on a device; the schedule and the skipped steps stay the same.
-  Two such steps in a row then have 6 graphs in flight, and 8 with `adaln_cache: false`, which is all
-  that the Lite runtime queues. The weights of every forecast go to the
+  Two such steps in a row then have 6 graphs in flight, of the 8 that the Lite runtime queues. With
+  `adaln_cache: false` and the AdaLN projections on the device they would be 8, with no room for one
+  more launch, so the key is refused there. The weights of every forecast go to the
   device on the first step. A request for 50 steps is 49 calls of the DiT; with the schedule of that
   config, SGLang's 50-step recipe for this model, the blocks run on 16 of them. The config also sets
   `spectrum_w: 0.5`, which blends the forecast with a local Taylor predictor (see below). Three settings are

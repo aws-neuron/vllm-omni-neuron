@@ -180,13 +180,18 @@ def test_the_backend_marks_the_transformer_with_the_layout(value, monkeypatch):
     monkeypatch.setattr(spectrum_neuron, "SPLIT_EPILOGUE_TRANSFORMERS", set())
     monkeypatch.setattr(spectrum_neuron.NeuronSpectrumBackend, "adapters", adapters := {})
     monkeypatch.setattr(spectrum_neuron, "NEURON_SPECTRUM_ADAPTERS", adapters)
+    seen = []
     adapter = generic.SpectrumAdapter(
-        build_context=lambda module: None, forecast=_compiled_forecast, error_fn=_compiled_error
+        build_context=lambda module: None,
+        forecast=_compiled_forecast,
+        install=lambda transformer: seen.append(transformer._spectrum_split_epilogue),
+        error_fn=_compiled_error,
     )
     spectrum_neuron.register_adapter("SomeTransformer", adapter, split_epilogue=value)
     pipeline = _pipeline_of("SomeTransformer")
     get_neuron_cache_backend("spectrum", {"spectrum_split_epilogue": value}).enable(pipeline)
     assert pipeline.transformer._spectrum_split_epilogue is value
+    assert seen == [value]  # there when the adapter is installed, which may refuse the split
 
 
 # ----------------------------------------------------------------------------- the summary line
