@@ -5,8 +5,8 @@
 # below, 40 steps and this boundary_ratio, the high-noise expert runs the first 15 steps and the
 # blocks on 8 of them (0-4, 6, 8, 11), the low-noise expert the other 25 steps and the blocks on 10
 # (15-19, 21, 23, 26, 30, 35). That is 18 of 40 steps for each CFG branch. The values are SGLang's
-# defaults. The T2V config adds `spectrum_w: 0.5`, which came closer to the uncached render on GPUs
-# for T2V; I2V was not measured, so this config keeps 1.0. Not yet run on Neuron.
+# defaults. The T2V config adds `w: 0.5`, which came closer to the uncached render on GPUs for T2V;
+# I2V was not measured, so this config keeps 1.0. Not yet run on Neuron.
 
 stages:
   - stage_id: 0
@@ -25,9 +25,10 @@ stages:
       vae_use_tiling: true
       cache_backend: spectrum
       cache_config:
-        spectrum_window_size: 2.0
-        spectrum_flex_window: 0.75
-        spectrum_warmup_steps: 5
+        spectrum_params:
+          window_size: 2.0
+          flex_window: 0.75
+          warmup_steps: 5
       model_config:
         tp_sequence_parallel: true
       parallel_config:

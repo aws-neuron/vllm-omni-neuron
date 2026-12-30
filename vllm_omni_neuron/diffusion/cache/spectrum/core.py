@@ -29,7 +29,7 @@ The schedule and the forecast follow SGLang's implementation
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, NamedTuple
 
@@ -128,33 +128,29 @@ class SpectrumParams:
                 raise ValueError(f"Spectrum {name} must be at least 1.")
 
     @classmethod
-    def from_mapping(
-        cls,
-        config: Mapping[str, Any],
-        prefix: str = "spectrum_",
-        other_keys: Collection[str] = (),
-    ) -> SpectrumParams:
-        """Build from the ``<prefix><field>`` keys of ``config``; other keys are left alone.
+    def from_mapping(cls, values: Mapping[str, Any]) -> SpectrumParams:
+        """Build from parameter names and their values, as a config file gives them.
 
-        A key that starts with ``prefix`` and names no field is an error, so that a misspelt key
-        does not silently fall back to the default. ``other_keys`` are keys with the prefix that
-        the caller reads itself: they are left alone too, and the error lists them as valid.
+        A name that is no parameter is an error, so that a misspelt one does not silently leave the
+        default in place. An integer stands for a float where the parameter is one: in a config
+        ``2`` means 2.0.
         """
-        names = {f.name for f in fields(cls)}
-        given = {
-            key[len(prefix) :]: value
-            for key, value in config.items()
-            if key.startswith(prefix) and key not in other_keys
-        }
-        unknown = sorted(set(given) - names)
+        names = cls.names()
+        unknown = sorted(set(values) - set(names))
         if unknown:
-            wrong = [prefix + name for name in unknown]
-            valid = ", ".join(sorted([*(prefix + name for name in names), *other_keys]))
-            raise ValueError(f"Unknown Spectrum keys: {wrong}. Valid keys: {valid}.")
+            raise ValueError(
+                f"Unknown Spectrum parameters: {unknown}. Valid names: {', '.join(names)}."
+            )
+        given = dict(values)
         for name in _FLOAT_FIELDS:
             if name in given and _is_int(given[name]):
                 given[name] = float(given[name])
         return cls(**given)
+
+    @classmethod
+    def names(cls) -> list[str]:
+        """The names of the parameters, in alphabetical order."""
+        return sorted(f.name for f in fields(cls))
 
 
 class SpectrumSchedule:

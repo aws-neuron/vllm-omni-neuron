@@ -272,7 +272,7 @@ def test_pipeline_parallelism_is_refused_on_every_stage(missing):
 def test_a_hooked_dit_runs_the_blocks_on_the_planned_steps(inputs):
     dit = _tiny_wan()
     plain = _twin(dit)
-    backend, _ = _enabled(8, {"spectrum_warmup_steps": 3}, transformer=dit)
+    backend, _ = _enabled(8, {"spectrum_params": {"warmup_steps": 3}}, transformer=dit)
     launches = _count(dit)
     outputs = [
         dit(inputs.latents, _timestep(step), inputs.positive, return_dict=False)[0]
@@ -294,7 +294,7 @@ def test_a_hooked_dit_runs_the_blocks_on_the_planned_steps(inputs):
 def test_a_forecast_step_is_the_head_of_the_weighted_sum(inputs):
     dit = _tiny_wan()
     plain = _twin(dit)
-    backend, _ = _enabled(8, {"spectrum_warmup_steps": 3}, transformer=dit)
+    backend, _ = _enabled(8, {"spectrum_params": {"warmup_steps": 3}}, transformer=dit)
     outputs = [
         dit(inputs.latents, _timestep(step), inputs.positive, return_dict=False)[0]
         for step in range(4)  # step 3 is the first forecast
@@ -342,8 +342,12 @@ def test_the_first_call_returns_the_cross_attention_kv_through_the_hook(inputs):
 def test_with_the_output_head_split_off_every_step_gives_the_same_output(inputs, capsys):
     dit = _tiny_wan()
     split = _twin(dit)
-    _enabled(8, {"spectrum_warmup_steps": 3}, transformer=dit)
-    _enabled(8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": True}, transformer=split)
+    _enabled(8, {"spectrum_params": {"warmup_steps": 3}}, transformer=dit)
+    _enabled(
+        8,
+        {"spectrum_params": {"warmup_steps": 3}, "spectrum_split_epilogue": True},
+        transformer=split,
+    )
     launches = _count(split)
     first = (inputs.latents, _timestep(0), inputs.positive)
     whole, ours = (model.forward_and_cache_cross_attention_kv(*first) for model in (dit, split))
@@ -374,7 +378,7 @@ def test_a_step_that_skips_the_blocks_still_returns_the_kv_a_call_asks_for(input
     """The pipeline asks for K/V when its cache has none for the context; that can be any step."""
     dit = _tiny_wan()
     plain = _twin(dit)
-    _enabled(8, {"spectrum_warmup_steps": 1}, transformer=dit)
+    _enabled(8, {"spectrum_params": {"warmup_steps": 1}}, transformer=dit)
     launches = _count(dit)
     dit.forward_and_cache_cross_attention_kv(inputs.latents, _timestep(0), inputs.positive)
     result = dit.forward_and_cache_cross_attention_kv(inputs.latents, _timestep(1), inputs.positive)
@@ -390,7 +394,7 @@ def test_a_step_that_skips_the_blocks_still_returns_the_kv_a_call_asks_for(input
 def test_the_kv_a_call_brings_come_back_as_they_are(inputs):
     """As from ``forward``: a call that brings K/V and asks for them gets the same tensors."""
     dit = _tiny_wan()
-    _enabled(8, {"spectrum_warmup_steps": 1}, transformer=dit)
+    _enabled(8, {"spectrum_params": {"warmup_steps": 1}}, transformer=dit)
     launches = _count(dit)
     first = dit.forward_and_cache_cross_attention_kv(inputs.latents, _timestep(0), inputs.positive)
     kv = tuple(first[1:])
@@ -413,7 +417,7 @@ def test_the_weights_of_an_expert_go_to_the_device_on_its_first_step(inputs, mon
     uploads = spectrum_neuron.WeightUploads()
     monkeypatch.setattr(spectrum_neuron, "_uploads", uploads)
     dit = _tiny_wan()
-    _enabled(8, {"spectrum_warmup_steps": 3}, transformer=dit)
+    _enabled(8, {"spectrum_params": {"warmup_steps": 3}}, transformer=dit)
     launches = _count(dit)
     for context in (inputs.positive, inputs.negative):
         dit(inputs.latents, _timestep(0), context, return_dict=False)
@@ -430,7 +434,9 @@ def test_the_weights_of_an_expert_go_to_the_device_on_its_first_step(inputs, mon
 @torch.no_grad()
 def test_the_weights_of_both_experts_go_to_the_device_on_the_first_step(inputs, uploads):
     high, low = _tiny_wan(0), _tiny_wan(1)
-    _, pipeline = _enabled(20, {"spectrum_warmup_steps": 3}, transformer=high, transformer_2=low)
+    _, pipeline = _enabled(
+        20, {"spectrum_params": {"warmup_steps": 3}}, transformer=high, transformer_2=low
+    )
     timesteps = [float(_timestep(step)) for step in range(20)]
     ws.announce_experts(pipeline, timesteps, boundary=timesteps[7])  # not below it: high-noise
     held = []
@@ -493,7 +499,7 @@ def test_the_pipelines_announce_the_steps_of_the_experts(
 def test_two_experts_and_two_cfg_branches_keep_four_schedules(inputs, capsys):
     """The loop of the pipeline: the high-noise expert, then the low-noise one, both branches."""
     high, low = _tiny_wan(0), _tiny_wan(1)
-    _enabled(20, {"spectrum_warmup_steps": 3}, transformer=high, transformer_2=low)
+    _enabled(20, {"spectrum_params": {"warmup_steps": 3}}, transformer=high, transformer_2=low)
     high_runs, low_runs = _count(high), _count(low)
     boundary = 8
     for step in range(20):
@@ -524,7 +530,7 @@ def test_two_experts_and_two_cfg_branches_keep_four_schedules(inputs, capsys):
 @torch.no_grad()
 def test_the_branches_are_told_apart_by_their_encoder_context(inputs):
     dit = _tiny_wan()
-    _enabled(6, {"spectrum_warmup_steps": 2}, transformer=dit)
+    _enabled(6, {"spectrum_params": {"warmup_steps": 2}}, transformer=dit)
     for step in range(6):
         for context in (inputs.positive, inputs.negative):
             dit(inputs.latents, _timestep(step), context, return_dict=False)
@@ -539,7 +545,7 @@ def test_the_published_step_index_is_the_time_axis(inputs, monkeypatch):
     from vllm_omni_neuron.diffusion.cache.spectrum import hook as generic
 
     low = _tiny_wan(1)
-    _enabled(40, {"spectrum_warmup_steps": 2}, transformer_2=low)
+    _enabled(40, {"spectrum_params": {"warmup_steps": 2}}, transformer_2=low)
     current = {"step": 0}
     monkeypatch.setattr(generic, "published_step_index", lambda: current["step"])
     for step in range(17, 23):
@@ -575,7 +581,7 @@ def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(split, inputs,
     """In CPU mode the backend runs the traced graph on the CPU: this covers the trace, not neuronx-cc."""
     dit = _tiny_wan()
     plain = _twin(dit)
-    config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
+    config = {"spectrum_params": {"warmup_steps": 3}, "spectrum_split_epilogue": split}
     backend, _ = _enabled(8, config, transformer=dit)
     dit.compile_spectrum(backend=get_compile_backend_name())
     first = dit.forward_and_cache_cross_attention_kv(inputs.latents, _timestep(0), inputs.positive)
@@ -738,7 +744,7 @@ def test_the_launches_between_two_waits_fit_the_lite_runtimes_queue(
                 return latents
 
         pipeline = Pipeline()
-        config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
+        config = {"spectrum_params": {"warmup_steps": 3}, "spectrum_split_epilogue": split}
         backend = get_neuron_cache_backend("spectrum", config)
         backend.enable(pipeline)
         backend.refresh(pipeline, 8)

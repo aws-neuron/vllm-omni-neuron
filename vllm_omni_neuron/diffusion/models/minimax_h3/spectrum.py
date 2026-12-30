@@ -77,7 +77,7 @@ from vllm_omni_neuron.diffusion.cache.spectrum_neuron import (
 TRANSFORMER_CLS_NAME = "MiniMaxH3Transformer3DModel"
 
 #: Inputs of the compiled forecast, and so the most outputs a request keeps. SGLang's
-#: ``H3_SPECTRUM_HISTORY_SIZE``; ``spectrum_history_size`` can only lower it.
+#: ``H3_SPECTRUM_HISTORY_SIZE``; the parameter ``history_size`` can only lower it.
 HISTORY_SLOTS = 8
 #: Weight of the forecast in its blend with the newest stored output, for the video rows and for
 #: the audio rows. SGLang's ``H3_VIDEO_BLEND_WEIGHT`` and ``H3_AUDIO_BLEND_WEIGHT``. At 0 the rows

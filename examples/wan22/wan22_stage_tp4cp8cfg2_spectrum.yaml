@@ -8,12 +8,12 @@
 # the blocks on 10 (17-21, 23, 25, 28, 32, 37). That is 19 of 40 steps for each CFG branch.
 #
 # The schedule is SGLang's default, not a calibration for this model: it depends on the step counts
-# only. `spectrum_w: 0.5` is not SGLang's default: it blends the forecast with a local Taylor
-# predictor. On GPUs, with upstream vLLM-Omni's Wan2.2 T2V A14B at 832x480, 33 frames and four seeds,
-# the mean per-frame SSIM against the uncached render was 0.882 to 0.934 with SGLang's defaults and
-# 0.905 to 0.932 with `spectrum_w: 0.5`, and the PSNR was higher with 0.5 for every seed. The weights
-# are computed on the host, so the blocks run on the same steps. A request that gives no
-# num_inference_steps runs the pipeline's 40. Not yet run on Neuron.
+# only. `w: 0.5` is not SGLang's default: it blends the forecast with a local Taylor predictor. On
+# GPUs, with upstream vLLM-Omni's Wan2.2 T2V A14B at 832x480, 33 frames and four seeds, the mean
+# per-frame SSIM against the uncached render was 0.882 to 0.934 with SGLang's defaults and 0.905 to
+# 0.932 with `w: 0.5`, and the PSNR was higher with 0.5 for every seed. The weights are computed on the
+# host, so the blocks run on the same steps. A request that gives no num_inference_steps runs the
+# pipeline's 40. Not yet run on Neuron.
 
 stages:
   - stage_id: 0
@@ -32,13 +32,14 @@ stages:
       vae_use_tiling: true
       cache_backend: spectrum
       cache_config:
-        # After `spectrum_warmup_steps` steps the blocks run once every floor(window) steps; the window
-        # starts at `spectrum_window_size` and grows by `spectrum_flex_window` each time they run.
-        spectrum_window_size: 2.0
-        spectrum_flex_window: 0.75
-        spectrum_warmup_steps: 5
-        # Weight of the forecast in (1 - w) * Taylor + w * Chebyshev; SGLang's default is 1.0.
-        spectrum_w: 0.5
+        spectrum_params:
+          # After `warmup_steps` steps the blocks run once every floor(window) steps; the window starts
+          # at `window_size` and grows by `flex_window` each time they run.
+          window_size: 2.0
+          flex_window: 0.75
+          warmup_steps: 5
+          # Weight of the forecast in (1 - w) * Taylor + w * Chebyshev; SGLang's default is 1.0.
+          w: 0.5
       model_config:
         tp_sequence_parallel: true
       parallel_config:

@@ -199,7 +199,9 @@ def _skip(dit, r, step: int, features: list[torch.Tensor], weights: np.ndarray):
 
 
 def _enabled(dit, num_steps: int, config=None):
-    backend = get_neuron_cache_backend("spectrum", config or {"spectrum_warmup_steps": 3})
+    backend = get_neuron_cache_backend(
+        "spectrum", config or {"spectrum_params": {"warmup_steps": 3}}
+    )
     pipeline = SimpleNamespace(transformer=dit)
     backend.enable(pipeline)
     backend.refresh(pipeline, num_steps)
@@ -517,7 +519,7 @@ def test_with_the_epilogue_split_off_every_step_gives_the_same_output(capsys):
     split = _twin(dit, adaln_cache=True)
     r = _request()
     _enabled(dit, 8)
-    _enabled(split, 8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": True})
+    _enabled(split, 8, {"spectrum_params": {"warmup_steps": 3}, "spectrum_split_epilogue": True})
     launches = {name: _count(split, name) for name in ("full", "blocks", "epilogue", "skip")}
     for step in range(8):
         inputs = _inputs(dit, r, step)
@@ -578,7 +580,7 @@ def test_the_output_is_a_dict_unless_the_caller_asks_for_a_tuple():
 def test_the_history_is_capped_at_eight_and_released_after_the_last_step(capsys):
     dit = _tiny_h3()
     r = _request()
-    backend = _enabled(dit, 14, {"spectrum_warmup_steps": 10})
+    backend = _enabled(dit, 14, {"spectrum_params": {"warmup_steps": 10}})
     launches = _count(dit, "skip")
     for step in range(13):
         dit(**_inputs(dit, r, step), return_dict=False)
@@ -652,7 +654,7 @@ def test_the_loop_runs_one_step_fewer_than_the_request_and_the_hook_follows(caps
     dit = _tiny_h3()
     r = _request()
     pipeline = _pipeline(dit)
-    backend = get_neuron_cache_backend("spectrum", {"spectrum_warmup_steps": 3})
+    backend = get_neuron_cache_backend("spectrum", {"spectrum_params": {"warmup_steps": 3}})
     backend.enable(pipeline)
     backend.refresh(pipeline, 10)
     blocks = _count(dit, "full")
@@ -710,7 +712,7 @@ def test_with_warmup_covering_the_run_the_loop_gives_the_plain_result(keyframes,
     r = _request(keyframes)
     expected = _denoise(_pipeline(_twin(dit, **options)), r, 10)
     pipeline = _pipeline(dit)
-    config = {"spectrum_warmup_steps": 50, "spectrum_split_epilogue": split}
+    config = {"spectrum_params": {"warmup_steps": 50}, "spectrum_split_epilogue": split}
     backend = get_neuron_cache_backend("spectrum", config)
     backend.enable(pipeline)
     backend.refresh(pipeline, 10)
@@ -732,7 +734,7 @@ def test_the_launches_in_flight_leave_room_in_the_lite_runtimes_queue(
         monkeypatch.setattr(h3_pipeline, "await_device_tensor", queue.wait)
         dit = _tiny_h3(**({adaln: True} if adaln else {}))
         pipeline = _pipeline(dit)
-        config = {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split}
+        config = {"spectrum_params": {"warmup_steps": 3}, "spectrum_split_epilogue": split}
         backend = get_neuron_cache_backend("spectrum", config)
         backend.enable(pipeline)
         backend.refresh(pipeline, 10)
@@ -801,7 +803,9 @@ def test_the_graphs_trace_as_fullgraphs_and_give_the_eager_result(split, traced)
     dit = _tiny_h3(adaln_cache=True)
     plain = _twin(dit)
     r = _request()
-    backend = _enabled(dit, 8, {"spectrum_warmup_steps": 3, "spectrum_split_epilogue": split})
+    backend = _enabled(
+        dit, 8, {"spectrum_params": {"warmup_steps": 3}, "spectrum_split_epilogue": split}
+    )
     dit.compile(backend=get_compile_backend_name(), fullgraph=True, dynamic=False)
     assert dit._compiled_call_impl is None  # the module's call stays the hook's
     outputs = [dit(**_inputs(dit, r, step), return_dict=False) for step in range(8)]

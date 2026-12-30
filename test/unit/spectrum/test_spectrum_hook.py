@@ -106,33 +106,61 @@ def _run_request(backend, pipeline, num_steps=50, branches=(None,), stop_after=N
 # ----------------------------------------------------------------------------- backend
 
 
-def test_backend_reads_the_spectrum_keys_of_the_cache_config():
+def test_backend_reads_the_parameters_under_spectrum_params():
     backend = _backend(
-        {"spectrum_warmup_steps": 3, "spectrum_window_size": 3, "rel_l1_thresh": 0.2}
+        {
+            "spectrum_params": {"warmup_steps": 3, "window_size": 3},
+            "rel_l1_thresh": 0.2,  # another backend's key
+            "some_other_key": 1,  # a key that vLLM-Omni does not know either
+        }
     )
     assert backend.params == core.SpectrumParams(warmup_steps=3, window_size=3.0)
 
 
-def test_backend_rejects_a_misspelt_key():
-    with pytest.raises(ValueError, match="spectrum_warmup"):
-        _backend({"spectrum_warmup": 3})
+@pytest.mark.parametrize("config", [{}, {"spectrum_params": {}}, {"spectrum_params": None}])
+def test_without_parameters_the_backend_takes_the_defaults(config):
+    """YAML reads a key with nothing under it as ``None``."""
+    assert _backend(config).params == core.SpectrumParams()
+
+
+@pytest.mark.parametrize("value", [0, False, "w=0.5", ["w", 0.5]])
+def test_spectrum_params_has_to_be_a_mapping(value):
+    with pytest.raises(ValueError, match="spectrum_params must be a mapping"):
+        _backend({"spectrum_params": value})
+
+
+def test_backend_rejects_a_misspelt_parameter():
+    with pytest.raises(ValueError, match="Unknown Spectrum parameters.*'warmup'"):
+        _backend({"spectrum_params": {"warmup": 3}})
+
+
+@pytest.mark.parametrize("key", ["spectrum_param", "spectrum_w", "enable_spectrum"])
+def test_backend_rejects_a_spectrum_key_that_it_does_not_read(key):
+    """A misspelt key, a parameter next to ``spectrum_params`` and SGLang's switch: each would do
+    nothing, and nothing would say so."""
+    message = rf"Unknown Spectrum keys.*'{key}'.*Valid keys: spectrum_params\. .*warmup_steps"
+    with pytest.raises(ValueError, match=message):
+        _backend({key: 1, "spectrum_params": {"m": 3}})
 
 
 def test_a_subclass_can_have_keys_of_its_own():
     class Backend(hook.SpectrumBackend):
         own_keys = ("spectrum_mine",)
 
-    config = {"spectrum_mine": 1, "spectrum_m": 3}
+    config = {"spectrum_mine": 1, "spectrum_params": {"m": 3}}
     assert Backend(config).params == core.SpectrumParams(m=3)
     with pytest.raises(ValueError, match="spectrum_mine"):
         hook.SpectrumBackend(config)
+    # A key that nobody reads is still an error, which then names the subclass's key as well.
+    with pytest.raises(ValueError, match="yours.*Valid keys: spectrum_params, spectrum_mine"):
+        Backend({"spectrum_yours": 1})
 
 
 def test_backend_accepts_a_plain_mapping():
     class Backend(hook.SpectrumBackend):
         adapters = {}
 
-    assert Backend({"spectrum_m": 3}).params.m == 3
+    assert Backend({"spectrum_params": {"m": 3}}).params.m == 3
 
 
 def test_enable_refuses_a_transformer_without_an_adapter():
@@ -188,7 +216,7 @@ def test_forecast_steps_return_the_head_of_the_weighted_sum():
 
 
 def test_with_warmup_covering_the_run_the_hook_is_transparent():
-    backend, pipeline = _enabled({"spectrum_warmup_steps": 50})
+    backend, pipeline = _enabled({"spectrum_params": {"warmup_steps": 50}})
     x, outputs = _run_request(backend, pipeline)
     plain = StubTransformer()
     assert pipeline.transformer.block_calls == 50
@@ -858,7 +886,8 @@ def test_the_summary_says_how_many_forecasts_a_history_cap_changed(monkeypatch):
     lines = []
     monkeypatch.setattr(hook.logger, "info", lambda message, *args: lines.append(message % args))
     adapter = hook.SpectrumAdapter(build_context=_build_context, max_history=16)
-    backend, pipeline = _enabled({"spectrum_flex_window": 0.25}, adapter=adapter)  # 18 real steps
+    # 18 real steps
+    backend, pipeline = _enabled({"spectrum_params": {"flex_window": 0.25}}, adapter=adapter)
     _run_request(backend, pipeline)
     registered = pipeline.transformer._hook_registry.get_hook("spectrum")
     assert registered.summaries["positive"]["capped_forecasts"] == 8
@@ -867,7 +896,7 @@ def test_the_summary_says_how_many_forecasts_a_history_cap_changed(monkeypatch):
 
 
 def test_a_blend_weight_below_one_reaches_the_forecast():
-    backend, pipeline = _enabled({"spectrum_w": 0.5, "spectrum_taylor_order": 2})
+    backend, pipeline = _enabled({"spectrum_params": {"w": 0.5, "taylor_order": 2}})
     x, outputs = _run_request(backend, pipeline, num_steps=8)  # steps 5 and 7 are forecasts
     plain = StubTransformer()
     real = [0, 1, 2, 3, 4, 6]

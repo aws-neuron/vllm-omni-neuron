@@ -34,8 +34,8 @@ later runs read the compilation cache.
 `flux_stage_spectrum.yaml` is `flux_stage.yaml` plus `cache_backend: spectrum`. Spectrum runs the
 transformer blocks on a fixed subset of the denoise steps and forecasts the output of the last
 single-stream block on the others, so the output differs from an uncached run. With the defaults
-and 28 steps the blocks run on 11 steps: 0-4, 6, 8, 11, 15, 20 and 25. The `spectrum_*` keys are
-described in [`examples/hunyuan/README.md`](../hunyuan/README.md#diffusion-caching-spectrum).
+and 28 steps the blocks run on 11 steps: 0-4, 6, 8, 11, 15, 20 and 25. The parameters are described
+in [`examples/hunyuan/README.md`](../hunyuan/README.md#diffusion-caching-spectrum).
 
 ```bash
 python examples/flux/run.py --stage-config examples/flux/flux_stage_spectrum.yaml --output fox.png

@@ -138,7 +138,7 @@ python VBench/evaluate.py \
 - **Spectrum is not validated on Neuron.** `cache_backend: spectrum`
   ([`wan22_stage_tp4cp8cfg2_spectrum.yaml`](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/wan22/wan22_stage_tp4cp8cfg2_spectrum.yaml))
   runs the transformer blocks on a fixed subset of the denoise steps and forecasts their output on the
-  others; the keys are those of the
+  others; the parameters are those of the
   [HunyuanVideo-1.5 example](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/hunyuan/README.md).
   With it a forward is still one graph: a step that runs the blocks launches the whole DiT, with the
   last block's output as one more output, and a step that skips them launches one graph with the
@@ -162,7 +162,7 @@ python VBench/evaluate.py \
   with every step set to run the blocks the video equals an uncached run exactly, both experts and
   both CFG branches ran the planned steps. Against the uncached render, at 832x480, 33 frames and 40
   steps, the mean per-frame SSIM for four seeds was 0.88 to 0.93 with SGLang's defaults and 0.90 to
-  0.93 with `spectrum_w: 0.5`, with more PSNR for every seed (0.1 to 2.7 dB), so the config sets 0.5.
+  0.93 with `w: 0.5`, with more PSNR for every seed (0.1 to 2.7 dB), so the config sets 0.5.
   Both are above the plugin's bar of 0.85 and lower than for HunyuanVideo-1.5 and FLUX.1-dev. Those
   numbers describe the algorithm on this model; they are not Neuron results.
 - **FP8 accuracy validation is in progress.** The VBench numbers above are for BF16. FP8 (`fp8_row_mx`) is functionally supported, but its accuracy has not yet been validated against the BF16 reference.

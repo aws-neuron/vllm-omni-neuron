@@ -26,7 +26,8 @@ stages:
       vae_use_tiling: true
       cache_backend: spectrum
       cache_config:
-        spectrum_warmup_steps: 2
+        spectrum_params:
+          warmup_steps: 2
       model_config:
         tp_sequence_parallel: true
       parallel_config:

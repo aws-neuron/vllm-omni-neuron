@@ -76,7 +76,9 @@ def _request(dit, num_steps: int = NUM_STEPS, seed: int = 3):
 
 
 def _enabled(dit, num_steps: int = NUM_STEPS, config=None):
-    backend = get_neuron_cache_backend("spectrum", config or {"spectrum_warmup_steps": 3})
+    backend = get_neuron_cache_backend(
+        "spectrum", config or {"spectrum_params": {"warmup_steps": 3}}
+    )
     pipeline = SimpleNamespace(transformer=dit)
     backend.enable(pipeline)
     backend.refresh(pipeline, num_steps)
@@ -377,7 +379,7 @@ def test_the_zeros_of_the_open_slots_wait_for_the_condition_graph_too(monkeypatc
     """With a warm-up of one step the second step forecasts, while that graph may still run. The
     first forecast of an image size copies zeros, even when the weights are on the device."""
     dit = _tiny_flux()
-    backend = _enabled(dit, config={"spectrum_warmup_steps": 1})
+    backend = _enabled(dit, config={"spectrum_params": {"warmup_steps": 1}})
     _denoise(dit, _request(dit), num_steps=2)
     events, fillers = [], spectrum_neuron.SlotFillers()  # as after a request of another size
     head, skip = dit._head_graph, fs.skip_blocks

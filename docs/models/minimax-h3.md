@@ -220,7 +220,7 @@ the JavisScore synchrony metric, and its
 - The pipeline runs one request in each batch, and one video for each request.
 - **Spectrum is not validated on Neuron.** `cache_backend: spectrum`
   (`examples/minimax_h3/minimax_h3_stage_spectrum.yaml`) runs the transformer blocks on a fixed subset
-  of the denoise steps and forecasts their output on the others; the keys are those of the
+  of the denoise steps and forecasts their output on the others; the parameters are those of the
   [HunyuanVideo-1.5 example](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/hunyuan/README.md).
   With it a step is still one launch of the DiT: a step that runs the blocks launches the whole
   model, with the last block's output as one more output of the graph, and a step that skips them
@@ -232,7 +232,7 @@ the JavisScore synchrony metric, and its
   more launch, so the key is refused there. The weights of every forecast go to the
   device on the first step. A request for 50 steps is 49 calls of the DiT; with the schedule of that
   config, SGLang's 50-step recipe for this model, the blocks run on 16 of them. The config also sets
-  `spectrum_w: 0.5`, which blends the forecast with a local Taylor predictor (see below). Three settings are
+  `w: 0.5`, which blends the forecast with a local Taylor predictor (see below). Three settings are
   fixed, as in SGLang: at most 8 block outputs are kept, the audio rows are held at the newest of
   them instead of being forecast, and the forecast of the video rows is averaged with it. With
   `adaln_cache: false` the AdaLN projections are still computed on the steps that skip the blocks,
@@ -246,7 +246,7 @@ the JavisScore synchrony metric, and its
   and the blocks ran on the 16 planned calls of the 50 that upstream's scheduler makes for 50 steps.
   Against the uncached render, at 448x256 and 107 frames, the mean per-frame SSIM for four seeds was
   0.84 to 0.97 with SGLang's recipe alone, one seed below the plugin's bar of 0.85, and 0.85 to 0.96
-  with `spectrum_w: 0.5`, every seed above it; the lowest single frame was 0.840. The held audio rows
+  with `w: 0.5`, every seed above it; the lowest single frame was 0.840. The held audio rows
   gave a soundtrack close to the uncached one but not equal. Those numbers describe the algorithm on
   this model; they are not Neuron results.
 

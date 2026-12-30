@@ -28,7 +28,8 @@ stages:
       distributed_executor_backend: mp
       cache_backend: spectrum
       cache_config:
-        spectrum_warmup_steps: 3
+        spectrum_params:
+          warmup_steps: 3
       parallel_config:
         tensor_parallel_size: 4
         ring_degree: 16

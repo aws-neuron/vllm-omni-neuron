@@ -40,7 +40,7 @@ def _compiled_error(predicted, actual):
 
 
 def test_spectrum_resolves_to_the_neuron_backend():
-    keys = {"spectrum_warmup_steps": 3}
+    keys = {"spectrum_params": {"warmup_steps": 3}}
     for config in (keys, DiffusionCacheConfig.from_dict(keys)):  # the runner has the latter
         backend = get_neuron_cache_backend("spectrum", config)
         assert type(backend) is spectrum_neuron.NeuronSpectrumBackend
@@ -129,7 +129,7 @@ def test_debug_comes_from_the_plugins_environment_variable(monkeypatch, value, e
 
 
 def test_the_split_key_is_the_neuron_backends_own():
-    config = {"spectrum_split_epilogue": True, "spectrum_warmup_steps": 3}
+    config = {"spectrum_split_epilogue": True, "spectrum_params": {"warmup_steps": 3}}
     backend = get_neuron_cache_backend("spectrum", config)
     assert backend.split_epilogue is True
     assert backend.params == core.SpectrumParams(warmup_steps=3)
@@ -139,6 +139,9 @@ def test_the_split_key_is_the_neuron_backends_own():
         get_neuron_cache_backend("spectrum", {"spectrum_split_epilog": True})
     with pytest.raises(ValueError, match="Unknown Spectrum keys"):
         generic.SpectrumBackend(config)
+    # Its place is next to spectrum_params, which holds the parameters that SGLang has too.
+    with pytest.raises(ValueError, match="Unknown Spectrum parameters"):
+        get_neuron_cache_backend("spectrum", {"spectrum_params": {"spectrum_split_epilogue": True}})
 
 
 @pytest.mark.parametrize("value", ["true", 1, None])

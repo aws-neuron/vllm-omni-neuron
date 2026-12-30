@@ -114,13 +114,14 @@ def spectrum_stage_config():
     header comment.
     """
     yaml = pytest.importorskip("yaml")
+    from vllm_omni_neuron.diffusion.cache import get_neuron_cache_backend
     from vllm_omni_neuron.diffusion.cache.spectrum import core
 
     def read(path):
         (stage,) = yaml.safe_load(path.read_text())["stages"]
         engine_args = stage["engine_args"]
         assert engine_args["cache_backend"] == "spectrum"
-        params = core.SpectrumParams.from_mapping(engine_args["cache_config"])
+        params = get_neuron_cache_backend("spectrum", engine_args["cache_config"]).params
         steps = stage["default_sampling_params"]["num_inference_steps"]
         real = core.planned_real_steps(params, steps)
         assert 0 < len(real) < steps  # the config does skip steps, and a real step comes first

@@ -55,8 +55,8 @@ SPLIT_EPILOGUE_TRANSFORMERS: set[str] = set()
 #: Inputs of a compiled forecast, and so the most features a branch keeps. A graph has a fixed
 #: number of inputs, and one graph per history length would be ten graphs in a default run. The
 #: default schedule stores 14 features in 50 steps. A schedule with more real steps than this fits
-#: its forecast to the newest ``FORECAST_SLOTS`` of them; ``spectrum_history_size`` can only lower
-#: the number. The slots a shorter history leaves open take zero tensors (see ``SlotFillers``).
+#: its forecast to the newest ``FORECAST_SLOTS`` of them; ``history_size`` can only lower the
+#: number. The slots a shorter history leaves open take zero tensors (see ``SlotFillers``).
 FORECAST_SLOTS = 16
 
 
@@ -69,9 +69,9 @@ class SlotFillers:
     every history length runs the same graph.
 
     The cost is memory: ``FORECAST_SLOTS`` minus the shortest history that is forecast from
-    (``spectrum_warmup_steps``; 11 tensors by default), each the size of one feature, kept until a
-    feature of another shape arrives. They are copied to the device at the first forecast of the
-    first request with that shape; later forecasts and requests find them here.
+    (``warmup_steps``; 11 tensors by default), each the size of one feature, kept until a feature
+    of another shape arrives. They are copied to the device at the first forecast of the first
+    request with that shape; later forecasts and requests find them here.
     """
 
     def __init__(self) -> None:

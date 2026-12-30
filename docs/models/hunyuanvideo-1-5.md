@@ -131,7 +131,7 @@ not depend on the device, on a GPU through upstream vLLM-Omni's HunyuanVideo-1.5
 adapter in `test/reference/spectrum_gpu`: with every step set to run the blocks the latents equal an
 uncached run exactly, the blocks run on the planned steps, and with the defaults the mean per-frame
 SSIM against the uncached render was 0.94 and 0.97 for two seeds at 848x480 and 33 frames, and 0.95
-and 0.98 with `spectrum_w: 0.5`. Those numbers describe the algorithm on this model; they are not
+and 0.98 with `w: 0.5`. Those numbers describe the algorithm on this model; they are not
 Neuron results.
 
 ## Known limitations

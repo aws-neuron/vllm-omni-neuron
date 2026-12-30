@@ -94,7 +94,7 @@ def _enable(model, config, num_steps=50):
 
 
 def test_spectrum_resolves_to_the_generic_backend_with_the_gpu_adapter():
-    backend = selector.get_cache_backend("spectrum", {"spectrum_warmup_steps": 2})
+    backend = selector.get_cache_backend("spectrum", {"spectrum_params": {"warmup_steps": 2}})
     assert type(backend).__name__ == "GpuReferenceSpectrumBackend"
     assert backend.params == core.SpectrumParams(warmup_steps=2)
     assert list(backend.adapters) == [
@@ -210,7 +210,7 @@ def test_forecast_steps_are_the_head_of_the_weighted_sum_of_real_features():
 
 def test_with_warmup_covering_the_run_the_output_is_bit_identical():
     plain, model = _models()
-    _enable(model, {"spectrum_warmup_steps": 50})
+    _enable(model, {"spectrum_params": {"warmup_steps": 50}})
     _, expected = _run(plain)
     _, actual = _run(model)
     assert all(torch.equal(a, e) for a, e in zip(actual, expected, strict=True))
@@ -341,7 +341,7 @@ def test_the_wan_gate_runs_single_output_blocks_as_the_loop_did():
 def test_two_wan_experts_and_two_cfg_branches_keep_four_schedules():
     """The high-noise expert runs steps 0-4 and the low-noise one 5-9, each with its own warm-up."""
     pipeline, _, _ = _wan_pipeline()
-    backend = _wan_enable(pipeline, {"spectrum_warmup_steps": 2}, 10)
+    backend = _wan_enable(pipeline, {"spectrum_params": {"warmup_steps": 2}}, 10)
     _wan_denoise(pipeline, 10, switch=5)
     summaries = _summaries(pipeline)
     for branch in ("positive", "negative"):
@@ -355,7 +355,7 @@ def test_two_wan_experts_and_two_cfg_branches_keep_four_schedules():
 
 def test_wan_real_steps_equal_the_unhooked_experts_bit_for_bit():
     pipeline, high, low = _wan_pipeline()
-    _wan_enable(pipeline, {"spectrum_warmup_steps": 2}, 10)
+    _wan_enable(pipeline, {"spectrum_params": {"warmup_steps": 2}}, 10)
     actual = _wan_denoise(pipeline, 10, switch=5)
     expected = _wan_denoise(
         SimpleNamespace(transformer=high, transformer_2=low), 10, switch=5, publish=False
@@ -368,7 +368,7 @@ def test_wan_real_steps_equal_the_unhooked_experts_bit_for_bit():
 
 def test_wan_with_warmup_covering_the_run_is_bit_identical():
     pipeline, high, low = _wan_pipeline()
-    _wan_enable(pipeline, {"spectrum_warmup_steps": 10}, 10)
+    _wan_enable(pipeline, {"spectrum_params": {"warmup_steps": 10}}, 10)
     actual = _wan_denoise(pipeline, 10, switch=5)
     expected = _wan_denoise(
         SimpleNamespace(transformer=high, transformer_2=low), 10, switch=5, publish=False
@@ -379,7 +379,7 @@ def test_wan_with_warmup_covering_the_run_is_bit_identical():
 def test_wan_branches_are_told_apart_by_their_context_on_the_second_expert_too():
     """Upstream stamps ``cfg_branch`` on ``pipeline.transformer`` only."""
     pipeline, _, _ = _wan_pipeline()
-    _wan_enable(pipeline, {"spectrum_warmup_steps": 2}, 10)
+    _wan_enable(pipeline, {"spectrum_params": {"warmup_steps": 2}}, 10)
     _wan_denoise(pipeline, 10, switch=5)
     states = pipeline.transformer_2._hook_registry.get_hook("spectrum").state_manager._states
     assert sorted(states) == ["spectrum_negative", "spectrum_positive"]
@@ -413,7 +413,7 @@ def test_the_output_capture_saves_outputs_and_summaries_and_returns_no_media(tmp
     try:
         spectrum_gpu_ref._patch_output_capture(module.__name__, "FakePipeline")
         pipeline = FakePipeline()
-        _wan_enable(pipeline, {"spectrum_warmup_steps": 2}, 10)
+        _wan_enable(pipeline, {"spectrum_params": {"warmup_steps": 2}}, 10)
         _wan_denoise(pipeline, 10, switch=5)
         path = tmp_path / "run"
         req = SimpleNamespace(
@@ -615,7 +615,7 @@ def test_h3_forecast_holds_audio_rows_and_averages_video_rows_with_the_newest():
 
     plain = MiniMaxH3DiTModel()
     model = copy.deepcopy(plain)
-    backend = _enable(model, {"spectrum_warmup_steps": 3}, num_steps=8)
+    backend = _enable(model, {"spectrum_params": {"warmup_steps": 3}}, num_steps=8)
     actual = _h3_run(model, 8)
     hook = model._hook_registry.get_hook("spectrum")
     assert hook.adapter.max_history == H3_HISTORY_SLOTS == 8
@@ -649,6 +649,6 @@ def test_h3_forecast_holds_audio_rows_and_averages_video_rows_with_the_newest():
 def test_h3_with_warmup_covering_the_run_is_bit_identical():
     plain = MiniMaxH3DiTModel()
     model = copy.deepcopy(plain)
-    _enable(model, {"spectrum_warmup_steps": 1000}, num_steps=8)
+    _enable(model, {"spectrum_params": {"warmup_steps": 1000}}, num_steps=8)
     for (av, aa), (ev, ea) in zip(_h3_run(model, 8), _h3_run(plain, 8), strict=True):
         assert torch.equal(av, ev) and torch.equal(aa, ea)

@@ -95,48 +95,29 @@ def test_w_between_zero_and_one_is_accepted(w):
     assert SpectrumParams(w=w, taylor_order=3).w == w
 
 
-def test_from_mapping_reads_the_blend_keys():
-    p = SpectrumParams.from_mapping({"spectrum_w": 0.5, "spectrum_taylor_order": 2})
-    assert (p.w, p.taylor_order) == (0.5, 2)
+def test_from_mapping_takes_the_names_of_the_parameters():
+    values = {"window_size": 3, "warmup_steps": 3, "w": 0.5, "taylor_order": 2}
+    p = SpectrumParams.from_mapping(values)
+    assert p == SpectrumParams(window_size=3.0, warmup_steps=3, w=0.5, taylor_order=2)
+    assert isinstance(p.window_size, float)  # YAML reads 3 as an integer
+    assert isinstance(values["window_size"], int)  # the caller's mapping is left as it is
+    assert SpectrumParams.from_mapping({}) == SpectrumParams()
 
 
-def test_from_mapping_reads_prefixed_keys_and_leaves_the_rest():
-    config = {
-        "spectrum_window_size": 3,  # an integer from YAML for a float field
-        "spectrum_warmup_steps": 3,
-        "rel_l1_thresh": 0.2,  # another backend's key
-        "coefficients": [1.0, 2.0],
-    }
-    p = SpectrumParams.from_mapping(config)
-    assert p == SpectrumParams(window_size=3.0, warmup_steps=3)
-    assert isinstance(p.window_size, float)
-
-
-@pytest.mark.parametrize("config", [{"spectrum_window_size": "2"}, {"spectrum_lam": True}])
-def test_from_mapping_converts_integers_and_nothing_else(config):
+@pytest.mark.parametrize("values", [{"window_size": "2"}, {"lam": True}])
+def test_from_mapping_converts_integers_and_nothing_else(values):
     """``2`` in a config means 2.0. A quoted number or a boolean is a mistake, and stays one."""
     with pytest.raises(ValueError, match="must be a finite number"):
-        SpectrumParams.from_mapping(config)
+        SpectrumParams.from_mapping(values)
 
 
-def test_from_mapping_rejects_a_misspelt_key():
-    with pytest.raises(ValueError, match="spectrum_warmup"):
-        SpectrumParams.from_mapping({"spectrum_warmup": 3})
-
-
-def test_from_mapping_leaves_the_keys_its_caller_reads():
-    config = {"spectrum_w": 0.5, "spectrum_mine": 1}
-    p = SpectrumParams.from_mapping(config, other_keys=("spectrum_mine",))
-    assert p == SpectrumParams(w=0.5)
-    with pytest.raises(ValueError, match="spectrum_mine"):
-        SpectrumParams.from_mapping(config)
-    # A key nobody reads is still an error, which then names the caller's keys too.
-    with pytest.raises(ValueError, match="spectrum_yours.*Valid keys: .*spectrum_mine"):
-        SpectrumParams.from_mapping({"spectrum_yours": 1}, other_keys=("spectrum_mine",))
-
-
-def test_from_mapping_of_nothing_is_the_defaults():
-    assert SpectrumParams.from_mapping({}) == SpectrumParams()
+def test_from_mapping_rejects_a_misspelt_name():
+    names = (
+        "flex_window, history_size, lam, m, tau_num_steps, taylor_order, w, warmup_steps, "
+        "window_size"
+    )
+    with pytest.raises(ValueError, match=rf"parameters: \['warmup'\]\. Valid names: {names}\.$"):
+        SpectrumParams.from_mapping({"warmup": 3, "w": 0.5})
 
 
 # ----------------------------------------------------------------------------- schedule

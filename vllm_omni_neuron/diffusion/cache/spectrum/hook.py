@@ -18,7 +18,7 @@ model-specific.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import torch
@@ -51,6 +51,10 @@ except ImportError:  # a vLLM-Omni without the forward context: no pipeline publ
     get_forward_context = is_forward_context_available = None
 
 logger = init_logger(__name__)
+
+#: Key of the cache config that holds the parameters: a mapping from the names of
+#: :class:`SpectrumParams` to values. SGLang's sampling parameter of that name takes the same.
+PARAMS_KEY = "spectrum_params"
 
 _FALSE = ("", "0", "false", "no", "off")
 
@@ -363,6 +367,32 @@ def config_mapping(config: Any) -> Mapping[str, Any]:
     return dict(getattr(config, "_extra_params", None) or {})
 
 
+def read_params(config: Mapping[str, Any], own_keys: Collection[str] = ()) -> SpectrumParams:
+    """The parameters that a cache config holds under :data:`PARAMS_KEY`; the defaults without it.
+
+    ``own_keys`` are the keys that the caller reads itself. Any other key with ``spectrum`` in its
+    name is an error, because it would do nothing: a misspelt key, a parameter written next to
+    ``spectrum_params`` instead of under it, or SGLang's ``enable_spectrum``, which is
+    ``cache_backend: spectrum`` here. The keys of other cache backends are left alone.
+    """
+    valid = (PARAMS_KEY, *own_keys)
+    unknown = sorted(key for key in config if "spectrum" in key and key not in valid)
+    if unknown:
+        raise ValueError(
+            f"Unknown Spectrum keys in the cache config: {unknown}. Valid keys: "
+            f"{', '.join(valid)}. The parameters go under {PARAMS_KEY}, by these names: "
+            f"{', '.join(SpectrumParams.names())}."
+        )
+    values = config.get(PARAMS_KEY)
+    if values is None:  # not given, or a key with nothing under it
+        return SpectrumParams()
+    if not isinstance(values, Mapping):
+        raise ValueError(
+            f"{PARAMS_KEY} must be a mapping of parameter names to values, got {values!r}."
+        )
+    return SpectrumParams.from_mapping(values)
+
+
 class SpectrumBackend(CacheBackend):
     """``cache_backend: spectrum``. Subclasses fill ``adapters`` and may replace ``hook_cls``."""
 
@@ -373,13 +403,12 @@ class SpectrumBackend(CacheBackend):
     debug_env = "VLLM_OMNI_SPECTRUM_DEBUG"
     #: Where a pipeline keeps its transformers. Wan2.2 holds a second expert in ``transformer_2``.
     transformer_attributes: tuple[str, ...] = ("transformer", "transformer_2")
-    #: Keys of the cache config that a subclass reads itself, with their ``spectrum_`` prefix. Any
-    #: other key with that prefix has to be a parameter.
+    #: Keys of the cache config that a subclass reads itself, next to :data:`PARAMS_KEY`.
     own_keys: tuple[str, ...] = ()
 
     def __init__(self, config: Any):
         super().__init__(config)
-        self.params = SpectrumParams.from_mapping(config_mapping(config), other_keys=self.own_keys)
+        self.params = read_params(config_mapping(config), self.own_keys)
         self.debug = os.environ.get(self.debug_env, "").strip().lower() not in _FALSE
 
     def transformers(self, pipeline: Any) -> list[tuple[str, torch.nn.Module]]:

@@ -314,7 +314,8 @@ def test_rank_zero_prints_one_summary_line_per_request(graph_calls, capsys):
 
 
 def test_the_summary_line_counts_the_forecasts_from_a_capped_history(graph_calls, capsys):
-    _, model = _enabled({"spectrum_flex_window": 0.25})  # 18 real steps, two more than the slots
+    # 18 real steps, two more than the slots
+    _, model = _enabled({"spectrum_params": {"flex_window": 0.25}})
     for step in range(50):
         _call(model, step)
     (line,) = [line for line in capsys.readouterr().out.splitlines() if "SPECTRUM_SUMMARY" in line]
@@ -342,7 +343,7 @@ def test_in_debug_mode_the_errors_come_from_the_compiled_measure(graph_calls, mo
 
 
 def test_a_blend_weight_below_one_changes_the_weights_and_not_the_graph(graph_calls):
-    backend, model = _enabled({"spectrum_w": 0.5})
+    backend, model = _enabled({"spectrum_params": {"w": 0.5}})
     for step in range(8):  # steps 5 and 7 are forecasts
         _call(model, step)
     assert {count for _, count in graph_calls} == {hy.FORECAST_SLOTS}  # the same 16 slots
@@ -390,7 +391,8 @@ def test_a_forecast_step_is_the_head_of_the_weighted_sum(graph_calls):
 
 
 def test_the_history_is_capped_at_the_slots_of_the_graph(graph_calls):
-    _, model = _enabled({"spectrum_flex_window": 0.25})  # 18 real steps in 50, the last at step 45
+    # 18 real steps in 50, the last at step 45
+    _, model = _enabled({"spectrum_params": {"flex_window": 0.25}})
     for step in range(49):  # one step short of the request: the last step releases the history
         _call(model, step)
     stepper = model._hook_registry.get_hook("spectrum").state_manager.get_state()

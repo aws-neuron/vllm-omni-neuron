@@ -21,11 +21,12 @@ stages:
       vae_use_tiling: true
       cache_backend: spectrum
       cache_config:
-        # After `spectrum_warmup_steps` steps the blocks run once every floor(window) steps; the window
-        # starts at `spectrum_window_size` and grows by `spectrum_flex_window` each time they run.
-        spectrum_window_size: 2.0
-        spectrum_flex_window: 0.75
-        spectrum_warmup_steps: 5
+        spectrum_params:
+          # After `warmup_steps` steps the blocks run once every floor(window) steps; the window starts
+          # at `window_size` and grows by `flex_window` each time they run.
+          window_size: 2.0
+          flex_window: 0.75
+          warmup_steps: 5
       parallel_config:
         tensor_parallel_size: 8
         ring_degree: 8

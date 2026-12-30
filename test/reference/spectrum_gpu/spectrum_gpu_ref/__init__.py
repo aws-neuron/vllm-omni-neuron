@@ -31,7 +31,7 @@ with upstream vLLM-Omni 0.32.0 and from the root of this repository,
             model="black-forest-labs/FLUX.1-dev",
             enable_cpu_offload=True,
             cache_backend="spectrum",
-            cache_config={"spectrum_w": 0.5},
+            cache_config={"spectrum_params": {"w": 0.5}},
         )
         params = OmniDiffusionSamplingParams(
             height=1024,
