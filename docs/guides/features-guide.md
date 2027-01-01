@@ -55,6 +55,7 @@ The current release supports the Wan2.2 A14B model family, HunyuanVideo-1.5 text
 | Precision | FP8 (ROW_MX Projections) | T2V; Trainium3 only |
 | Acceleration | Cache-DiT | T2V; approximate, opt-in |
 | Acceleration | TeaCache | HunyuanVideo-1.5; approximate, opt-in through its TeaCache stage configs |
+| Acceleration | MagCache | FLUX.1-dev; approximate, opt-in, see its [README](https://github.com/aws-neuron/vllm-omni-neuron/blob/main/examples/flux/README.md#magcache) |
 | Measurement | Warm end-to-end generation latency | T2V and I2V |
 | Generation | Real-time camera-controlled AR-Diffusion (`/v1/realtime/video`) | LingBot-World-V2 14B causal-fast; Trn2 and Trn3, LNC 1; see its [model card](../models/lingbot-world-v2.md) |
 

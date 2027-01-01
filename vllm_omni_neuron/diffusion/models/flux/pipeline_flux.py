@@ -2,6 +2,7 @@
 """NeuronFluxPipeline: FLUX.1-dev text-to-image on Neuron with a compiled batch of one image."""
 
 import json
+import logging
 import os
 import statistics
 import time
@@ -33,10 +34,13 @@ from vllm_omni_neuron.diffusion.models.flux.flux_transformer import (
     NeuronFluxTransformer2DModel,
     compile_unit,
 )
+from vllm_omni_neuron.diffusion.models.flux.magcache import build_schedule
 from vllm_omni_neuron.diffusion.models.flux.text_encoders import (
     NeuronCLIPTextEncoder,
     NeuronT5Encoder,
 )
+
+logger = logging.getLogger(__name__)
 
 PIPELINE_REGISTRY = [
     {
@@ -70,6 +74,7 @@ class NeuronFluxPipeline(FluxPipeline):
     """FLUX.1-dev on Neuron: compiled text encoders, TP/CP DiT, distributed VAE, per-image loop."""
 
     supports_cpu_compile = True
+    default_num_inference_steps = 28
 
     dummy_run_num_frames = 0
 
@@ -87,6 +92,8 @@ class NeuronFluxPipeline(FluxPipeline):
 
         model_config = dict(od_config.model_config or {})
         t5_precision = model_config.pop("t5_precision", "bf16")
+        self._magcache_options: dict | None = None  # None: off
+        self._warned_magcache_layout = False
 
         self.scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
             model, subfolder="scheduler", local_files_only=local_files_only
@@ -199,19 +206,51 @@ class NeuronFluxPipeline(FluxPipeline):
             embeds.prompt_embeds, embeds.pooled, t_proj, g_proj, layout
         )
 
+    def enable_magcache(self, **options) -> None:
+        """Turn MagCache on with these ``build_schedule`` options (``cache_backend: mag_cache``)."""
+        # Built to reject bad options at start-up; every image builds its own.
+        build_schedule(self.default_num_inference_steps, **options)
+        self._magcache_options = options
+
+    def _magcache_reuse(self, layout, num_steps) -> list[bool] | None:
+        """Per step, whether it reuses the residual; None runs the uncached path."""
+        if self._magcache_options is None:
+            return None
+        if not self.transformer.folds(layout):
+            if not self._warned_magcache_layout:
+                self._warned_magcache_layout = True
+                logger.warning(
+                    "MagCache supports folded layouts only; running %d image tokens uncached",
+                    layout.image_tokens,
+                )
+            return None
+        plan = build_schedule(num_steps, **self._magcache_options)
+        reuse = [decision.reuse for decision in plan]
+        return reuse if any(reuse) else None
+
     def denoise(self, latents, cond, height, width, num_steps, guidance_scale):
         """Run the flow-matching Euler loop; returns final latents and per-step seconds.
 
         Three-graph steps wait on the previous step's latents (two steps in flight), others on each.
+        The MagCache residual lives in this call only, so no two images share one.
         """
         layout = self.transformer.sequence_layout(height, width)
         _, _, dt = self._schedule(height, width, num_steps, guidance_scale)
         step_seconds = []
         lag = self.transformer.folds(layout)
+        reuse = self._magcache_reuse(layout, len(dt))
+        residual = None
+        self._num_reuse_steps = 0
         t0 = time.perf_counter()
         for i in range(len(dt)):
             previous = latents
-            latents = self.transformer(latents, cond, i, layout, dt[i])
+            if reuse is None:
+                latents = self.transformer(latents, cond, i, layout, dt[i])
+            else:
+                latents, residual = self.transformer.magcache_step(
+                    latents, cond, i, layout, dt[i], residual if reuse[i] else None
+                )
+                self._num_reuse_steps += reuse[i]
             await_device_tensor(previous if lag else latents)
             step_seconds.append(time.perf_counter() - t0)
             t0 = time.perf_counter()
@@ -263,7 +302,7 @@ class NeuronFluxPipeline(FluxPipeline):
             raise NotImplementedError("latent output is not supported for FLUX.1-dev on Neuron")
         height = params.height or 1024
         width = params.width or 1024
-        num_steps = params.num_inference_steps or 28
+        num_steps = params.num_inference_steps or self.default_num_inference_steps
         guidance_scale = params.guidance_scale if params.guidance_scale_provided else 3.5
         n = params.num_outputs_per_prompt if params.num_outputs_per_prompt > 0 else 1
         self.transformer.sequence_layout(height, width)
@@ -278,6 +317,8 @@ class NeuronFluxPipeline(FluxPipeline):
         # changes every image of the request.
         noise = [self.prepare_latents(height, width, generator) for generator in generators]
         cond = self.condition(embeds, height, width, num_steps, guidance_scale)
+        if self._collect_perf:  # keep the text and condition graphs out of the denoise time
+            await_device_tensor(cond.final)
         condition_seconds = time.perf_counter() - t0
         denoise_seconds = vae_decode_seconds = 0.0
         step_seconds: list[float] = []
@@ -287,6 +328,8 @@ class NeuronFluxPipeline(FluxPipeline):
             latents, step_seconds = self.denoise(
                 noise[i], cond, height, width, num_steps, guidance_scale
             )
+            if self._collect_perf:  # a folding layout leaves the last step in flight
+                await_device_tensor(latents)
             denoise_seconds += time.perf_counter() - t0
             t0 = time.perf_counter()
             image = self.decode(latents, height, width)
@@ -300,6 +343,9 @@ class NeuronFluxPipeline(FluxPipeline):
             return [DiffusionOutput(output=None)]
         e2e_forward_seconds = time.perf_counter() - t_start
         if self._collect_perf:
+            from vllm_omni_neuron.diffusion.ar_diffusion.memory import log_device_hbm
+
+            hbm = log_device_hbm("FLUX rank 0 after generation")
             metrics = {
                 "text_encode_seconds": text_encode_seconds,
                 "condition_seconds": condition_seconds,
@@ -314,6 +360,9 @@ class NeuronFluxPipeline(FluxPipeline):
                 "height": height,
                 "width": width,
                 "num_steps": len(step_seconds),
+                "num_full_steps": len(step_seconds) - self._num_reuse_steps,
+                "num_reuse_steps": self._num_reuse_steps,
+                "device_hbm_used_bytes": hbm and hbm[0],
                 "guidance_scale": guidance_scale,
             }
             metrics_dir = os.path.join(os.environ["WORKLOAD_OUTPUT_RW"], "metrics")

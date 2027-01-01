@@ -15,6 +15,12 @@ The FLUX Action NOTICE file reads:
   Model components retain their Black Forest Labs copyright and Apache-2.0 notices.
   Model weights and datasets are separate artifacts; this repository includes neither.
 
+This product includes software derived from MagCache
+(https://github.com/Zehong-Ma/MagCache, commit 566c3a16d1754e7c2e1726d0e3696e48fc660604),
+licensed under the Apache License, Version 2.0. Files derived from MagCache4FLUX/magcache_flux.py:
+  vllm_omni_neuron/diffusion/models/flux/magcache.py
+  test/unit/test_flux_magcache_reference.py
+
 This product includes example data from LingBot-World
 (https://github.com/Robbyant/lingbot-world, examples/00), licensed under the Apache License,
 Version 2.0, unmodified:
