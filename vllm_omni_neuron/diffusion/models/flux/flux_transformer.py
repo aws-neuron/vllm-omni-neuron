@@ -721,6 +721,8 @@ class NeuronFluxTransformer2DModel(nn.Module):
         self._euler_graph = flow_match_euler_step
         self._head_graph = type(self)._head
         self._tail_graph = type(self)._tail
+        self._tail_capture_graph = type(self)._tail_capture
+        self._mag_reuse_graph = type(self)._mag_reuse
 
     @property
     def dtype(self) -> torch.dtype:
@@ -855,6 +857,31 @@ class NeuronFluxTransformer2DModel(nn.Module):
         out = self._final(h, final_mod, step, image_rows)
         return out if dt is None else flow_match_euler_step(latents, out, dt)
 
+    def _tail_capture(
+        self, blocks, h, mods, final_mod, step, cos, sin, image_rows, latents, dt, img_index_tp
+    ):
+        """:meth:`_tail` with the Euler update, also returning the MagCache residual: this TP rank's
+        ``[1, L / tp, dim]`` image rows after the last block minus their embedding."""
+        h = self._single_chain(blocks, h, mods, step, cos, sin)
+        x = self.x_embedder(latents.index_select(1, img_index_tp))
+        # The joint rows of a TP rank are its text, then its image shard (_join).
+        residual = h[:, h.shape[1] - x.shape[1] :] - x
+        out = self._final(h, final_mod, step, image_rows)
+        return flow_match_euler_step(latents, out, dt), residual
+
+    def _mag_reuse(self, latents, residual, img_index_tp, final_mod, step, dt):
+        """A MagCache reuse step: image embedding plus ``residual`` in place of the blocks, then the
+        math of :meth:`_final` on the TP shard, gathering the projected rows, and the Euler update."""
+        h = self.x_embedder(latents.index_select(1, img_index_tp)) + residual
+        scale, shift = final_mod.index_select(0, step).chunk(2, dim=1)
+        h = F.layer_norm(h, h.shape[-1:], eps=_NORM_EPS)
+        out = self.proj_out(h * (1 + scale)[:, None] + shift[:, None])
+        if self.tp_size > 1:
+            out = self._sp_gather(out, self._tp_group, self.tp_size)
+        if self.cp_size > 1:
+            out = self.cp_coord.all_gather(out.contiguous(), dim=1)
+        return flow_match_euler_step(latents, out, dt)
+
     def _final(self, h, mod, step, image_rows):
         """Gather the joint rows, take the image rows in natural order, final norm and projection."""
         if self.tp_size > 1:
@@ -886,8 +913,25 @@ class NeuronFluxTransformer2DModel(nn.Module):
         out = self._per_block(latents, cond, step, layout)
         return out if dt is None else self._euler_graph(latents, out, dt)
 
-    def _folded(self, latents, cond, step, layout, dt):
-        """Three graphs per step: embed + double blocks + join, single-block chunks, tail."""
+    def magcache_step(self, latents, cond: FluxConditioning, index: int, layout, dt, residual):
+        """Denoise step ``index`` of a folding layout under MagCache: ``(latents, residual)``.
+
+        Without ``residual`` the step runs every block and returns this TP rank's new residual; with
+        one it reuses it in place of the blocks.
+        """
+        step = cond.steps[index]
+        if residual is None:
+            return self._folded(latents, cond, step, layout, dt, capture=True)
+        latents = self._mag_reuse_graph(
+            self, latents, residual, layout.img_index_tp, cond.final, step, dt
+        )
+        return self._track(latents), residual
+
+    def _folded(self, latents, cond, step, layout, dt, capture=False):
+        """Three graphs per step: embed + double blocks + join, single-block chunks, tail.
+
+        With ``capture`` the tail also returns the MagCache residual: ``(latents, residual)``.
+        """
         cos, sin = layout.joint_cos, layout.joint_sin
         h = self._track(
             self._head_graph(
@@ -909,6 +953,22 @@ class NeuronFluxTransformer2DModel(nn.Module):
             blocks = self.single_transformer_blocks[i : i + n]
             h = self._track(self._single_graph(blocks, h, cond.single[i : i + n], step, cos, sin))
         blocks = self.single_transformer_blocks[last:]
+        if capture:
+            latents, residual = self._tail_capture_graph(
+                self,
+                blocks,
+                h,
+                cond.single[last:],
+                cond.final,
+                step,
+                cos,
+                sin,
+                layout.joint_image_rows,
+                latents,
+                dt,
+                layout.img_index_tp,
+            )
+            return self._track(latents), residual
         return self._track(
             self._tail_graph(
                 self,
@@ -960,6 +1020,12 @@ class NeuronFluxTransformer2DModel(nn.Module):
         self._euler_graph = compile_unit(flow_match_euler_step, "flux_euler_step", *args_, **kwargs)
         self._head_graph = compile_unit(type(self)._head, "flux_head", *double_args, **kwargs)
         self._tail_graph = compile_unit(type(self)._tail, "flux_tail", *args_, **kwargs)
+        self._tail_capture_graph = compile_unit(
+            type(self)._tail_capture, "flux_tail_capture", *args_, **kwargs
+        )
+        self._mag_reuse_graph = compile_unit(
+            type(self)._mag_reuse, "flux_mag_reuse", *args_, **kwargs
+        )
         return self
 
     def load_weights(self, path: str) -> None:
